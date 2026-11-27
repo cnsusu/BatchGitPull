@@ -9,7 +9,8 @@ BatchGitPull —— 批量对「总项目文件夹」下的多个 git 仓库执�
   命令行模式（无界面）     python batch_git_pull.pyw --cli <目录> [--only a,b,c] [--merge] [--jobs N]
   自测                     python batch_git_pull.pyw --selftest
 
-只做 git pull：不 stash / reset / checkout / clean / push，失败如实报告。
+批量只做 git pull；界面上可对单个仓库「提交并推送 / 推送」（先提交，再拉取合并远端，最后推送）。
+从不执行 stash / reset / checkout / clean / force push，失败如实报告。
 """
 
 import argparse
@@ -59,7 +60,14 @@ ST_UPTODATE = "已是最新"
 ST_FAIL = "失败"
 ST_TIMEOUT = "超时"
 ST_CANCEL = "已取消"
-BAD_STATUSES = (ST_FAIL, ST_TIMEOUT)
+ST_PUSHED = "已推送"
+ST_CONFLICT = "有冲突"
+BAD_STATUSES = (ST_FAIL, ST_TIMEOUT, ST_CONFLICT)
+
+# 「提交推送」列的动作
+ACT_COMMIT_PUSH = "提交并推送"
+ACT_PUSH = "推送"
+ACT_RESOLVE = "编辑冲突"
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -98,12 +106,21 @@ ERROR_RULES = [
      "仓库被其他 git 进程占用（或残留 index.lock）"),
     (("dubious ownership",),
      "仓库目录所有者不受信任（需配置 safe.directory）"),
+    (("[remote rejected]", "pre-receive hook declined", "protected branch"),
+     "远端拒绝了推送（受保护分支或服务端钩子）"),
+    (("Updates were rejected", "[rejected]", "non-fast-forward", "fetch first"),
+     "推送被拒绝：远端在此期间有了新提交，请重试"),
+    (("nothing to commit", "no changes added to commit"),
+     "没有可提交的改动"),
+    (("Please tell me who you are", "unable to auto-detect email address"),
+     "未配置提交者身份（git config user.name / user.email）"),
 ]
 
 MSG_MERGE_PENDING = "上次合并未完成，需先解决冲突并提交"
 MSG_REBASE_PENDING = "上次变基未完成，需先完成或中止变基"
 MSG_DETACHED = "处于游离 HEAD，未在任何分支上"
 MSG_NO_UPSTREAM = "当前分支未设置上游分支"
+MSG_PUSH_REJECTED = "推送被拒绝：远端在此期间有了新提交，请重试"
 
 _CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)[^/@\s'\"]+@")
 
@@ -144,8 +161,38 @@ class SyncInfo:
     changed: int = 0            # 已跟踪文件的未提交改动（含已暂存）
     untracked: int = 0
     conflicts: int = 0
+    merging: bool = False       # 合并进行中（MERGE_HEAD 存在）
     detail: str = ""
     checked_at: float = 0.0
+
+
+@dataclass
+class Change:
+    """工作区的一项改动（提交对话框里的一行）。"""
+    path: str
+    xy: str                     # porcelain v2 的 XY；未跟踪为 "??"
+    label: str
+    untracked: bool = False
+    conflict: bool = False
+
+    @property
+    def staged(self):
+        # 已暂存的改动必定进入本次提交（git commit 提交整个暂存区）
+        return not self.untracked and not self.conflict and self.xy[:1] != "."
+
+    @property
+    def needs_add(self):
+        # 只有已暂存、工作区无额外改动的项（如已暂存的删除）不需要再 git add
+        return self.untracked or self.conflict or self.xy[1:2] != "."
+
+
+@dataclass
+class ChangeSet:
+    ok: bool = True
+    error: str = ""
+    changes: list = None
+    merging: bool = False
+    merge_msg: str = ""
 
 
 @dataclass
@@ -499,6 +546,14 @@ def parse_status_v2(text, info):
     return info
 
 
+def _git_dir(repo_path, git):
+    d = os.path.join(repo_path, ".git")
+    if os.path.isdir(d):
+        return d
+    r = git(["rev-parse", "--absolute-git-dir"])   # .git 为文件（worktree / submodule）
+    return r.out.strip() if r.rc == 0 else ""
+
+
 def check_repo(repo, fetch=True, token=None):
     token = token or CancelToken()
     info = SyncInfo()
@@ -527,6 +582,8 @@ def check_repo(repo, fetch=True, token=None):
                       else classify_error(r.text) or f"git 退出码 {r.rc}")
         return finish()
     parse_status_v2(r.out, info)
+    gd = _git_dir(repo.path, git)
+    info.merging = bool(gd) and os.path.exists(os.path.join(gd, "MERGE_HEAD"))
 
     # 只有设置了上游才有比较对象；不带参数的 fetch 取当前分支上游所在的 remote（与 pull 一致）
     if fetch and info.upstream:
@@ -572,6 +629,8 @@ def sync_parts(info):
         parts.append(f"未推送 {info.ahead}")
     if info.conflicts:
         parts.append(f"冲突 {info.conflicts}")
+    elif info.merging:
+        parts.append("合并未提交")
     if info.changed:
         parts.append(f"未提交 {info.changed}")
     if info.untracked:
@@ -583,6 +642,21 @@ def sync_text(info):
     if info is None:
         return ""
     return " · ".join(sync_parts(info)) or "已同步"
+
+
+def sync_action(info):
+    """「提交推送」列应显示的动作；空串表示无需操作或无法操作。"""
+    if info is None or not info.ok or info.error:
+        return ""
+    if info.conflicts:
+        return ACT_RESOLVE
+    if info.detached or not info.upstream or info.upstream_gone:
+        return ""   # 没有可推送的上游
+    if info.merging or info.changed or info.untracked:
+        return ACT_COMMIT_PUSH
+    if info.ahead:
+        return ACT_PUSH
+    return ""
 
 
 def check_many(items, fetch, jobs, token, on_result=None):
@@ -604,6 +678,205 @@ def check_many(items, fetch, jobs, token, on_result=None):
     with ThreadPoolExecutor(max_workers=jobs) as ex:
         for key, repo in items:
             ex.submit(one, key, repo)
+
+
+# ---------------------------------------------------------------------------
+# 提交并推送（单个仓库，由用户在界面上逐个触发）
+# 流程：git add 选中文件 → git commit → git pull --no-rebase（合并远端）→ git push。
+# 合并冲突时停下，由用户解决后再次「提交并推送」（完成合并提交）。从不 force push。
+# ---------------------------------------------------------------------------
+
+_CHANGE_CODES = {"M": "修改", "A": "新增", "D": "删除", "R": "重命名", "C": "复制", "T": "类型变更"}
+
+
+def _change_label(xy):
+    x, y = xy[0], xy[1]
+    label = _CHANGE_CODES.get(y if y != "." else x, xy)
+    if x != "." and y != ".":
+        label += "（部分暂存）"
+    elif x != ".":
+        label += "（已暂存）"
+    return label
+
+
+def parse_changes_z(text):
+    """解析 `git status --porcelain=v2 -z` 输出为 Change 列表（路径不经转义，可含空格/中文）。"""
+    changes = []
+    toks = (text or "").split("\0")
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        i += 1
+        if len(t) < 2 or t.startswith("#"):
+            continue
+        kind = t[0]
+        if kind == "?":
+            changes.append(Change(t[2:], "??", "未跟踪", untracked=True))
+        elif kind == "1":
+            parts = t.split(" ", 8)
+            if len(parts) == 9:
+                changes.append(Change(parts[8], parts[1], _change_label(parts[1])))
+        elif kind == "2":
+            parts = t.split(" ", 9)
+            i += 1   # 下一个 token 是原路径
+            if len(parts) == 10:
+                changes.append(Change(parts[9], parts[1], _change_label(parts[1])))
+        elif kind == "u":
+            parts = t.split(" ", 10)
+            if len(parts) == 11:
+                changes.append(Change(parts[10], parts[1], "冲突", conflict=True))
+    return changes
+
+
+def _clean_merge_msg(text):
+    lines = [ln for ln in (text or "").splitlines() if not ln.startswith("#")]
+    return "\n".join(lines).strip()
+
+
+def list_changes(repo, token=None):
+    """读取工作区改动与合并状态，供提交对话框使用（只读）。"""
+    cs = ChangeSet(changes=[])
+
+    def git(args, timeout=CHECK_TIMEOUT):
+        return run_git(repo.path, args, timeout, token)
+
+    r = git(["--no-optional-locks", "status", "--porcelain=v2", "-z"])
+    if r.rc != 0 or r.timed_out:
+        cs.ok = False
+        cs.error = (f"命令执行超过 {r.timeout:.0f} 秒" if r.timed_out
+                    else classify_error(r.text) or f"git 退出码 {r.rc}")
+        return cs
+    cs.changes = parse_changes_z(r.out)
+    gd = _git_dir(repo.path, git)
+    if gd and os.path.exists(os.path.join(gd, "MERGE_HEAD")):
+        cs.merging = True
+        try:
+            with open(os.path.join(gd, "MERGE_MSG"), encoding="utf-8", errors="replace") as f:
+                cs.merge_msg = _clean_merge_msg(f.read())
+        except OSError:
+            pass
+    return cs
+
+
+def commit_push_repo(repo, message=None, paths=(), token=None):
+    """message 为 None 时只推送（不提交）；paths 为要 git add 的路径（完成合并时可为空）。"""
+    token = token or CancelToken()
+    t0 = time.monotonic()
+    logs = []
+    committed = False
+
+    def git(args, timeout=CHECK_TIMEOUT):
+        r = run_git(repo.path, args, timeout, token)
+        logs.append(r.render())
+        return r
+
+    def done(status, msg):
+        return PullResult(status, msg, "\n\n".join(logs), time.monotonic() - t0)
+
+    def prefix():
+        return "已提交到本地；" if committed else ""
+
+    def stopped(r):
+        if token.cancelled:
+            return done(ST_CANCEL, prefix() + "已取消")
+        if r.timed_out:
+            return done(ST_TIMEOUT, f"{prefix()}命令执行超过 {r.timeout:.0f} 秒，已终止")
+        return None
+
+    def head():
+        r = git(["rev-parse", "-q", "--verify", "HEAD"])
+        return r.out.strip() if r.rc == 0 else ""
+
+    if token.cancelled:
+        return done(ST_CANCEL, "已取消")
+
+    # 1. 预检：必须在分支上且有上游（push 不带参数，按上游配置推送，与 pull 一致）
+    r = git(["symbolic-ref", "--short", "-q", "HEAD"])
+    if (x := stopped(r)):
+        return x
+    if r.rc == 1:
+        return done(ST_FAIL, MSG_DETACHED)
+    if r.rc != 0:
+        return done(ST_FAIL, classify_error(r.text) or f"git 退出码 {r.rc}")
+    r = git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    if (x := stopped(r)):
+        return x
+    if r.rc != 0:
+        return done(ST_FAIL, MSG_NO_UPSTREAM)
+
+    # 2. 提交
+    if message is not None:
+        tmp = tempfile.mkdtemp(prefix="bgp_commit_")
+        try:
+            if paths:
+                spec = os.path.join(tmp, "pathspec")
+                with open(spec, "wb") as f:   # 用文件传路径：不受命令行长度限制
+                    f.write(b"\0".join(p.encode("utf-8") for p in paths))
+                r = git(["--literal-pathspecs", "add", "-A", f"--pathspec-from-file={spec}",
+                         "--pathspec-file-nul"])
+                if (x := stopped(r)):
+                    return x
+                if r.rc != 0:
+                    return done(ST_FAIL, "暂存文件失败：" + (classify_error(r.text) or f"退出码 {r.rc}"))
+            msgf = os.path.join(tmp, "message")
+            with open(msgf, "w", encoding="utf-8", newline="\n") as f:
+                f.write(message.strip() + "\n")
+            r = git(["commit", "-F", msgf], PULL_TIMEOUT)   # 提交钩子可能较慢
+            if (x := stopped(r)):
+                return x
+            if r.rc != 0:
+                return done(ST_FAIL, "提交失败：" + (classify_error(r.text) or f"退出码 {r.rc}"))
+            committed = True
+        finally:
+            _rmtree(tmp)
+
+    # 3. 拉取并合并远端，再推送；推送被拒（期间远端又有新提交）时重来一次
+    merged = False
+    for attempt in range(2):
+        before = head()
+        r = git(["pull", "--no-rebase", "--no-edit"], PULL_TIMEOUT)
+        if (x := stopped(r)):
+            return x
+        if r.rc != 0:
+            gd = _git_dir(repo.path, git)
+            if gd and os.path.exists(os.path.join(gd, "MERGE_HEAD")):
+                return done(ST_CONFLICT, f"{prefix()}合并远端时产生冲突，请点「编辑冲突」解决，"
+                                         "再点「提交并推送」完成合并并推送")
+            return done(ST_FAIL, f"{prefix()}拉取远端失败：" + (classify_error(r.text) or f"退出码 {r.rc}"))
+        merged = merged or head() != before
+        r = git(["rev-list", "--count", "@{u}..HEAD"])
+        try:
+            n = int(r.out.strip())
+        except ValueError:
+            n = -1
+        if n == 0:
+            return done(ST_UPTODATE, prefix() + "没有需要推送的提交")
+        r = git(["push"], PULL_TIMEOUT)
+        if (x := stopped(r)):
+            return x
+        if r.rc == 0:
+            parts = ["已提交"] if committed else []
+            if merged:
+                parts.append("已合并远端更新")
+            parts.append(f"已推送 {n} 个提交" if n > 0 else "已推送")
+            return done(ST_PUSHED, "，".join(parts))
+        msg = classify_error(r.text) or f"退出码 {r.rc}"
+        if msg != MSG_PUSH_REJECTED or attempt:
+            return done(ST_FAIL, f"{prefix()}推送失败：{msg}")
+    return done(ST_FAIL, f"{prefix()}推送失败")
+
+
+def find_tortoisegit():
+    p = shutil.which("TortoiseGitProc")
+    if p:
+        return p
+    for env in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env)
+        if base:
+            c = os.path.join(base, "TortoiseGit", "bin", "TortoiseGitProc.exe")
+            if os.path.isfile(c):
+                return c
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -691,7 +964,7 @@ def set_dpi_awareness():
 
 STATUS_TAG = {
     ST_UPDATED: "ok", ST_FAIL: "bad", ST_TIMEOUT: "bad", ST_RUN: "run",
-    ST_CANCEL: "muted", ST_IDLE: "muted",
+    ST_CANCEL: "muted", ST_IDLE: "muted", ST_PUSHED: "ok", ST_CONFLICT: "bad",
 }
 
 
@@ -730,7 +1003,8 @@ class App:
         self.check_full = True
         self.check_iids = set()
         self.stale_after = None      # 重新勾选后的补查定时器
-        self.pending_pull = None     # 检查进行中时点了拉取：(only,)，检查停止后再开始
+        self.pending = None          # 检查进行中时点了拉取/提交推送：检查停止后再执行的回调
+        self.op_iid = None           # 正在提交推送的行
 
         self._setup_style()
         self._build()
@@ -833,12 +1107,12 @@ class App:
         paned.pack(fill="both", expand=True, padx=pad)
 
         tf = ttk.Frame(paned)
-        cols = ("check", "name", "branch", "sync", "status", "message", "time")
+        cols = ("check", "name", "branch", "sync", "action", "status", "message", "time")
         self.tree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="extended")
         heads = {"check": "☑", "name": "项目", "branch": "分支", "sync": "本地/远端",
-                 "status": "拉取状态", "message": "说明", "time": "耗时"}
-        widths = {"check": 36, "name": 170, "branch": 100, "sync": 230, "status": 80,
-                  "message": 300, "time": 60}
+                 "action": "提交推送", "status": "执行状态", "message": "说明", "time": "耗时"}
+        widths = {"check": 36, "name": 160, "branch": 90, "sync": 210, "action": 100,
+                  "status": 70, "message": 260, "time": 56}
         left = ("name", "branch", "sync", "message")
         for c in cols:
             self.tree.heading(c, text=heads[c], anchor="w" if c in left else "center")
@@ -857,6 +1131,7 @@ class App:
         self.tree.tag_configure("warn", foreground="#bc4c00")
         self.tree.tag_configure("dirty", foreground="#8250df")
         self.tree.bind("<Button-1>", self._on_click)
+        self.tree.bind("<Motion>", self._on_motion)
         self.tree.bind("<Double-1>", self._on_double)
         self.tree.bind("<Button-3>", self._on_right_click)
         self.tree.bind("<space>", self._on_space)
@@ -880,6 +1155,7 @@ class App:
         self.menu.add_command(label="打开目录", command=lambda: self._open_folder(self.menu_iid))
         self.menu.add_command(label="复制说明", command=lambda: self._copy_message(self.menu_iid))
         self.menu.add_command(label="仅重试此项", command=lambda: self.start_pull([self.menu_iid]))
+        self.menu.add_command(label=ACT_COMMIT_PUSH, command=lambda: self.do_action(self.menu_iid))
 
     # ---- 状态 ----
     def _set_status(self, text):
@@ -903,14 +1179,15 @@ class App:
         secs = r["seconds"]
         t = f"{secs:.1f}s" if secs else ""
         sync = r["sync"]
+        act = self._row_action(iid)
         values = ("☑" if r["checked"] else "☐", r["repo"].name, r["repo"].branch,
-                  sync_text(sync), r["status"], r["message"], t)
+                  sync_text(sync), f"[ {act} ]" if act else "", r["status"], r["message"], t)
         tag = STATUS_TAG.get(r["status"])
         # 有未提交改动/冲突时用单独的紫色，与「待拉取/未推送」等橙色区分；拉取失败仍显示红色
-        dirty = r["checked"] and sync is not None and (sync.changed or sync.conflicts)
+        dirty = r["checked"] and sync is not None and (sync.changed or sync.conflicts or sync.merging)
         if r["status"] == ST_IDLE and r["checked"] and sync is not None:
             tag = "dirty" if dirty else ("warn" if sync_parts(sync) else None)
-        elif dirty and r["status"] in (ST_UPDATED, ST_UPTODATE):
+        elif dirty and r["status"] in (ST_UPDATED, ST_UPTODATE, ST_PUSHED):
             tag = "dirty"
         # 未勾选：不再检查，整行置灰，保留上次结果仅供参考
         self.tree.item(iid, values=values, tags=(tag,) if tag else ())
@@ -1081,20 +1358,43 @@ class App:
         else:
             self.check_all()
 
+    def _cell_column(self, e):
+        """鼠标所在单元格的列名（check/name/.../action），不在单元格上返回 None。"""
+        if self.tree.identify_region(e.x, e.y) != "cell":
+            return None
+        try:
+            return self.tree.column(self.tree.identify_column(e.x), "id")
+        except tk.TclError:
+            return None
+
     def _on_click(self, e):
-        if (self.tree.identify_region(e.x, e.y) == "cell"
-                and self.tree.identify_column(e.x) == "#1"):
-            iid = self.tree.identify_row(e.y)
-            if iid:
-                self._set_checked([iid], lambda r: not r["checked"])
+        col = self._cell_column(e)
+        iid = self.tree.identify_row(e.y)
+        if not iid:
+            return
+        if col == "check":
+            self._set_checked([iid], lambda r: not r["checked"])
+        elif col == "action" and self._row_action(iid):
+            # 先让行被选中（详情区可见），再执行动作
+            self.root.after_idle(lambda: self.do_action(iid))
+
+    def _on_motion(self, e):
+        iid = self.tree.identify_row(e.y)
+        hot = bool(iid) and self._cell_column(e) == "action" and bool(self._row_action(iid))
+        cursor = "hand2" if hot else ""
+        if str(self.tree.cget("cursor")) != cursor:
+            self.tree.configure(cursor=cursor)
 
     def _on_double(self, e):
         iid = self.tree.identify_row(e.y)
         if not iid:
             return
-        if self.tree.identify_column(e.x) == "#1":
+        col = self._cell_column(e)
+        if col == "check":
             self._set_checked([iid], lambda r: not r["checked"])
             return "break"
+        if col == "action":
+            return "break"   # 单击已触发动作，双击不再打开目录
         self._open_folder(iid)
         return "break"
 
@@ -1112,6 +1412,10 @@ class App:
         self.menu_iid = iid
         busy = self.running or self.scanning
         self.menu.entryconfigure(2, state="disabled" if busy else "normal")
+        act = self._row_action(iid)
+        self.menu.entryconfigure(3, label=(act + ("…" if act == ACT_COMMIT_PUSH else ""))
+                                 if act else "提交推送（无需操作）",
+                                 state="normal" if act and not busy else "disabled")
         try:
             self.menu.tk_popup(e.x_root, e.y_root)
         finally:
@@ -1168,7 +1472,7 @@ class App:
                     lines.append(f"上游分支：{sync.upstream}")
                 if sync.fetch_error:
                     lines.append(f"远端获取失败：{sync.fetch_error}（「待拉取」为上次获取时的结果）")
-            lines.append(f"拉取状态：{r['status']}")
+            lines.append(f"执行状态：{r['status']}")
             if r["message"]:
                 lines.append(f"说明：{r['message']}")
             if r["seconds"]:
@@ -1187,7 +1491,7 @@ class App:
             return
         if self.checking:
             # 后台 fetch 与 pull 同时写同一仓库会争抢引用锁：先停检查，检查线程结束后再拉取
-            self.pending_pull = (only,)
+            self.pending = lambda: self.start_pull(only)
             self.check_token.cancel()
             self._set_status("正在停止状态检查，随后开始拉取…")
             return
@@ -1272,6 +1576,120 @@ class App:
         # pull 已获取过远端，这里只刷新本地状态
         self.start_check(False, quiet=True)
 
+    # ---- 提交推送 ----
+    def _row_action(self, iid):
+        r = self.rows.get(iid)
+        if r is None or not r["checked"] or iid == self.op_iid:
+            return ""
+        return sync_action(r["sync"])
+
+    def do_action(self, iid):
+        act = self._row_action(iid)
+        if not act:
+            return
+        if self.running or self.scanning:
+            self._set_status("正在执行其他操作，请稍后再试")
+            return
+        r = self.rows[iid]
+        repo, sync = r["repo"], r["sync"]
+        if act == ACT_RESOLVE:
+            self.open_conflict_editor(iid)
+        elif act == ACT_PUSH:
+            if messagebox.askyesno(
+                    APP_NAME, f"把 {repo.name} [{repo.branch}] 的 {sync.ahead} 个本地提交推送到 "
+                              f"{sync.upstream}？\n\n推送前会先拉取远端；远端有新提交时自动合并，"
+                              "有冲突则停下等你解决。", parent=self.root):
+                self._start_op(iid, None, ())
+        else:
+            self._set_status(f"正在读取 {repo.name} 的改动…")
+            threading.Thread(target=lambda: self.events.put(
+                ("changes", iid, repo.path, list_changes(repo))), daemon=True).start()
+
+    def _on_changes(self, iid, path, cs):
+        r = self.rows.get(iid)
+        if r is None or r["repo"].path != path or self.running or self.scanning:
+            return
+        if not cs.ok:
+            self._set_status(f"读取改动失败：{cs.error}")
+            return
+        if not cs.changes and not cs.merging:
+            self._set_status(f"{r['repo'].name} 没有需要提交的改动")
+            self.start_check(False, quiet=True, only={iid})
+            return
+        self._set_status("")
+        dlg = CommitDialog(self, r["repo"], r["sync"], cs)
+        if dlg.result is not None and iid in self.rows and self.rows[iid]["repo"].path == path:
+            message, paths = dlg.result
+            self._start_op(iid, message, paths)
+
+    def _start_op(self, iid, message, paths):
+        if self.running or self.scanning or iid not in self.rows:
+            return
+        if self.checking:
+            # 后台 fetch 与提交/拉取/推送同时写同一仓库会争抢锁：先停检查
+            self.pending = lambda: self._start_op(iid, message, paths)
+            self.check_token.cancel()
+            self._set_status("正在停止状态检查，随后开始提交推送…")
+            return
+        r = self.rows[iid]
+        r.update(status=ST_RUN, message="", detail="", seconds=None)
+        self.token = CancelToken()
+        self.running = True
+        self.op_iid = iid
+        self.btn_stop.configure(text="停止")
+        self._update_controls()
+        self._render_row(iid)
+        self._show_detail()
+        what = "推送" if message is None else "提交并推送"
+        self._set_status(f"正在{what} {r['repo'].name}（先拉取合并远端，再推送）…")
+        threading.Thread(target=self._op_worker, args=(iid, r["repo"], message, paths, self.token),
+                         daemon=True).start()
+
+    def _op_worker(self, iid, repo, message, paths, token):
+        try:
+            res = commit_push_repo(repo, message, paths, token)
+        except Exception:
+            res = PullResult(ST_FAIL, "内部错误（详见详情）", traceback.format_exc(), 0.0)
+        self.events.put(("op_done", iid, res))
+
+    def _on_op_done(self, iid, res):
+        self.running = False
+        self.op_iid = None
+        self.btn_stop.configure(text="停止")
+        if iid in self.rows:
+            row = self.rows[iid]
+            row.update(status=res.status, message=res.message, detail=res.detail, seconds=res.seconds)
+            if res.status in (ST_PUSHED, ST_UPTODATE) and row["sync"] is not None:
+                row["sync"].fetch_error = ""   # 拉取/推送成功说明远端可达
+            self._render_row(iid)
+            if iid in self.tree.selection():
+                self._show_detail()
+            self._set_status(f"{row['repo'].name}：{res.status}  {res.message}".rstrip())
+        self._update_controls()
+        if self.closing:
+            self._destroy()
+            return
+        self.start_check(False, quiet=True, only={iid})   # 刷新该行的本地状态与按钮
+
+    def open_conflict_editor(self, iid):
+        repo = self.rows[iid]["repo"]
+        exe = find_tortoisegit()
+        if exe:
+            path = os.path.normpath(repo.path)
+            if path.endswith("\\"):
+                path += "."   # 避免 "E:\" 里的反斜杠转义掉结尾引号
+            try:
+                # TortoiseGit 的参数解析不认 list2cmdline 的整体加引号形式，手工拼命令行
+                subprocess.Popen(f'"{exe}" /command:resolve /path:"{path}"', close_fds=True)
+                self._set_status("已打开 TortoiseGit 解决冲突：双击文件编辑并标记为已解决，"
+                                 "回到本窗口后点「提交并推送」完成合并")
+                return
+            except OSError:
+                pass
+        self._open_folder(iid)
+        self._set_status("未找到 TortoiseGit，已打开仓库目录：请用编辑器解决冲突文件后 git add，"
+                         "再回来点「提交并推送」")
+
     # ---- 状态检查 ----
     def _jobs(self):
         try:
@@ -1319,7 +1737,7 @@ class App:
             self.check_token.cancel()
             self.check_gen += 1
             self.checking = False
-        self.pending_pull = None
+        self.pending = None
 
     def _on_check_result(self, iid, res):
         if iid not in self.rows or res.cancelled:
@@ -1344,10 +1762,9 @@ class App:
         cancelled = self.check_token is not None and self.check_token.cancelled
         self._update_controls()
         self._update_sync_summary()
-        if self.pending_pull is not None:
-            (only,) = self.pending_pull
-            self.pending_pull = None
-            self.start_pull(only)
+        if self.pending is not None:
+            pending, self.pending = self.pending, None
+            pending()
             return
         if fetch and not cancelled and self.check_full:
             # 只有全量检查才推进基准时间；补查若也推进，会把其他行判成过期而循环重查
@@ -1472,6 +1889,11 @@ class App:
             self.detail.insert("1.0", ev[1])
         elif kind == "run_done":
             self._on_run_done()
+        elif kind == "op_done":
+            self._on_op_done(ev[1], ev[2])
+        elif kind == "changes":
+            # 对话框是模态的（内部有事件循环），放到 after_idle 里打开，避免阻塞本次队列处理
+            self.root.after_idle(lambda: self._on_changes(ev[1], ev[2], ev[3]))
         elif kind == "check_result":
             if ev[1] == self.check_gen:
                 self._on_check_result(ev[2], ev[3])
@@ -1481,7 +1903,7 @@ class App:
 
     def on_close(self):
         if self.running:
-            if not messagebox.askyesno(APP_NAME, "正在拉取，确定停止并退出吗？", parent=self.root):
+            if not messagebox.askyesno(APP_NAME, "正在执行 git 操作，确定停止并退出吗？", parent=self.root):
                 return
             self.closing = True
             self.stop()
@@ -1507,6 +1929,133 @@ class App:
 
     def run(self):
         self.root.mainloop()
+
+
+class CommitDialog:
+    """模态对话框：填写提交说明、勾选要提交的文件。result = (message, paths) 或 None。"""
+
+    def __init__(self, app, repo, sync, cs):
+        self.result = None
+        self.cs = cs
+        px = app.px
+        top = self.top = tk.Toplevel(app.root)
+        top.title(f"{ACT_COMMIT_PUSH} - {repo.name}")
+        top.transient(app.root)
+        top.geometry(f"{px(760)}x{px(540)}")
+        top.minsize(px(520), px(380))
+        frm = ttk.Frame(top, padding=px(8))
+        frm.pack(fill="both", expand=True)
+
+        up = sync.upstream if sync is not None else ""
+        ttk.Label(frm, text=f"分支：{repo.branch}" + (f"  →  {up}" if up else "") +
+                  "　　提交后会先拉取并合并远端，再推送").pack(anchor="w")
+        if cs.merging:
+            ttk.Label(frm, foreground="#8250df",
+                      text="仓库处于合并中：本次提交将完成合并（冲突需已全部解决）").pack(anchor="w", pady=(4, 0))
+
+        ttk.Label(frm, text="提交说明：").pack(anchor="w", pady=(8, 2))
+        self.msg = tk.Text(frm, height=4, wrap="word", undo=True)
+        self.msg.pack(fill="x")
+        if cs.merge_msg:
+            self.msg.insert("1.0", cs.merge_msg)
+
+        bottom = ttk.Frame(frm)
+        bottom.pack(side="bottom", fill="x", pady=(8, 0))
+        self.note_var = tk.StringVar()
+        ttk.Label(bottom, textvariable=self.note_var, foreground="#cf222e").pack(side="left")
+        ttk.Button(bottom, text="取消", command=self.cancel).pack(side="right")
+        ttk.Button(bottom, text=ACT_COMMIT_PUSH, command=self.ok).pack(side="right", padx=6)
+
+        hdr = ttk.Frame(frm)
+        hdr.pack(fill="x", pady=(8, 2))
+        ttk.Label(hdr, text="要提交的文件（未跟踪的新文件默认不勾选；已暂存的文件一定会提交）：").pack(side="left")
+        ttk.Button(hdr, text="全不选", command=lambda: self._set_all(False)).pack(side="right")
+        ttk.Button(hdr, text="全选", command=lambda: self._set_all(True)).pack(side="right", padx=4)
+
+        lf = ttk.Frame(frm)
+        lf.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(lf, columns=("check", "kind", "path"), show="headings",
+                                 selectmode="extended")
+        for c, text, w, anchor in (("check", "☑", 36, "center"), ("kind", "状态", 110, "w"),
+                                   ("path", "文件", 520, "w")):
+            self.tree.heading(c, text=text, anchor=anchor)
+            self.tree.column(c, width=px(w), anchor=anchor, stretch=(c == "path"))
+        vsb = ttk.Scrollbar(lf, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.tree.tag_configure("muted", foreground="#808080")
+        self.tree.tag_configure("bad", foreground="#cf222e")
+
+        self.checked = {}
+        self.locked = set()   # 已暂存：一定会提交，不能取消
+        for i, c in enumerate(cs.changes):
+            iid = f"c{i}"
+            self.checked[iid] = not c.untracked and not c.conflict
+            if c.staged:
+                self.locked.add(iid)
+            self.tree.insert("", "end", iid=iid)
+            self._render(iid)
+        self.tree.bind("<Button-1>", self._on_click)
+        self.tree.bind("<space>", self._on_space)
+        top.bind("<Escape>", lambda e: self.cancel())
+        top.bind("<Control-Return>", lambda e: self.ok())
+        top.protocol("WM_DELETE_WINDOW", self.cancel)
+
+        if any(c.conflict for c in cs.changes):
+            self.note_var.set("仍有未解决的冲突文件，请先「编辑冲突」")
+        top.grab_set()
+        self.msg.focus_set()
+        top.wait_window()
+
+    def _render(self, iid):
+        c = self.cs.changes[int(iid[1:])]
+        tag = "bad" if c.conflict else ("muted" if not self.checked[iid] else "")
+        self.tree.item(iid, values=("☑" if self.checked[iid] else "☐", c.label, c.path),
+                       tags=(tag,) if tag else ())
+
+    def _toggle(self, iids, value=None):
+        for iid in iids:
+            if (iid in self.checked and iid not in self.locked
+                    and not self.cs.changes[int(iid[1:])].conflict):
+                self.checked[iid] = (not self.checked[iid]) if value is None else value
+                self._render(iid)
+
+    def _set_all(self, value):
+        self._toggle(list(self.checked), value)
+
+    def _on_click(self, e):
+        if (self.tree.identify_region(e.x, e.y) == "cell"
+                and self.tree.column(self.tree.identify_column(e.x), "id") == "check"):
+            iid = self.tree.identify_row(e.y)
+            if iid:
+                self._toggle([iid])
+
+    def _on_space(self, e):
+        self._toggle(list(self.tree.selection()))
+        return "break"
+
+    def ok(self):
+        message = self.msg.get("1.0", "end").strip()
+        if not message:
+            self.note_var.set("请填写提交说明")
+            self.msg.focus_set()
+            return
+        if any(c.conflict for c in self.cs.changes):
+            self.note_var.set("仍有未解决的冲突文件，请先「编辑冲突」")
+            return
+        chosen = [self.cs.changes[int(iid[1:])] for iid, v in self.checked.items() if v]
+        # 已暂存的改动一定会进入本次提交；合并中允许不选文件（只完成合并）
+        staged = any(c.staged for c in self.cs.changes)
+        if not chosen and not staged and not self.cs.merging:
+            self.note_var.set("请至少勾选一个文件")
+            return
+        self.result = (message, [c.path for c in chosen if c.needs_add])
+        self.top.destroy()
+
+    def cancel(self):
+        self.result = None
+        self.top.destroy()
 
 
 def run_gui(initial_dir=None):
@@ -1914,6 +2463,114 @@ def run_selftest():
         check("CLI --status 正常 -> 退出码 0", rc == 0, str(rc))
         rc = run_cli([swork, "--status", "--only", "s_unreach"])
         check("CLI --status 获取失败 -> 退出码 1", rc == 1, str(rc))
+
+        out("\n== 提交并推送 ==")
+        ch = parse_changes_z("1 .M N... 100644 100644 100644 a a a b.txt\0"
+                             "2 R. N... 100644 100644 100644 a a R100 新 名.txt\0old.txt\0"
+                             "u UU N... 1 1 1 1 a a a c.txt\0? 目录/\0")
+        check("parse_changes_z",
+              [(c.path, c.staged, c.needs_add, c.untracked, c.conflict) for c in ch] ==
+              [("a b.txt", False, True, False, False), ("新 名.txt", True, False, False, False),
+               ("c.txt", False, True, False, True), ("目录/", False, True, True, False)], str(ch))
+        check("sync_action", (sync_action(SyncInfo(ok=True, upstream="o/m", changed=1)),
+                              sync_action(SyncInfo(ok=True, upstream="o/m", untracked=1)),
+                              sync_action(SyncInfo(ok=True, upstream="o/m", ahead=2)),
+                              sync_action(SyncInfo(ok=True, upstream="o/m", conflicts=1)),
+                              sync_action(SyncInfo(ok=True, upstream="o/m", merging=True)),
+                              sync_action(SyncInfo(ok=True, upstream="o/m", behind=3)),
+                              sync_action(SyncInfo(ok=True, changed=1))) ==
+              (ACT_COMMIT_PUSH, ACT_COMMIT_PUSH, ACT_PUSH, ACT_RESOLVE, ACT_COMMIT_PUSH, "", ""))
+
+        cwork = os.path.join(tmp, "cwork")
+        os.makedirs(cwork)
+
+        def cclone(bare, name):
+            dst = os.path.join(cwork, name)
+            g(cwork, "clone", "-q", bare, dst)
+            return Repo(name, dst, read_branch(dst))
+
+        def remote_log(bare):
+            return g(bare, "log", "--format=%s", "main")
+
+        # 远端无新提交：只提交勾选的文件，未勾选的改动保留
+        bare, seed = new_remote("c_simple")
+        rp = cclone(bare, "c_simple")
+        write(os.path.join(rp.path, "a.txt"), "local a\n")
+        write(os.path.join(rp.path, "b.txt"), "local b\n")
+        os.makedirs(os.path.join(rp.path, "新 目录"))
+        write(os.path.join(rp.path, "新 目录", "n.txt"), "n\n")
+        s = check_repo(rp, fetch=False)
+        check("提交推送: 有改动 -> 显示提交并推送", sync_action(s) == ACT_COMMIT_PUSH, sync_action(s))
+        cs = list_changes(rp)
+        paths = sorted(c.path for c in cs.changes)
+        check("提交推送: list_changes", paths == ["a.txt", "b.txt", "新 目录/"], str(paths))
+        r = commit_push_repo(rp, "提交 a 和新目录\n\n#123 正文", ["a.txt", "新 目录/"])
+        check("提交推送: 已推送", r.status == ST_PUSHED and "已推送 1" in r.message,
+              f"{r.status} {r.message}")
+        check("提交推送: 远端收到中文说明（含 # 行）",
+              g(bare, "log", "-1", "--format=%B", "main").strip() == "提交 a 和新目录\n\n#123 正文",
+              g(bare, "log", "-1", "--format=%B", "main"))
+        s = check_repo(rp, fetch=False)
+        check("提交推送: 未勾选的 b.txt 仍未提交", s.changed == 1 and s.ahead == 0
+              and read(os.path.join(rp.path, "b.txt")) == "local b\n", sync_text(s))
+
+        # 远端有新提交、不冲突：提交 → 合并 → 推送
+        bare, seed = new_remote("c_merge")
+        rp = cclone(bare, "c_merge")
+        push_change(seed, "b.txt", "remote b\n")
+        write(os.path.join(rp.path, "a.txt"), "local a\n")
+        r = commit_push_repo(rp, "local a", ["a.txt"])
+        check("提交推送: 远端有新提交 -> 合并后推送",
+              r.status == ST_PUSHED and "合并" in r.message, f"{r.status} {r.message}")
+        s = check_repo(rp)
+        check("提交推送: 合并后已同步", sync_text(s) == "已同步" and
+              read(os.path.join(rp.path, "b.txt")) == "remote b\n", sync_text(s))
+        check("提交推送: 远端含本地提交", "local a" in remote_log(bare), remote_log(bare))
+
+        # 冲突：停在合并中 → 显示编辑冲突 → 解决后再提交推送
+        bare, seed = new_remote("c_conflict")
+        rp = cclone(bare, "c_conflict")
+        push_change(seed, "a.txt", "remote\n")
+        write(os.path.join(rp.path, "a.txt"), "local\n")
+        r = commit_push_repo(rp, "local change", ["a.txt"])
+        check("冲突: 状态=有冲突", r.status == ST_CONFLICT and "编辑冲突" in r.message,
+              f"{r.status} {r.message}")
+        s = check_repo(rp, fetch=False)
+        check("冲突: 显示编辑冲突", s.conflicts == 1 and s.merging and sync_action(s) == ACT_RESOLVE,
+              f"{sync_text(s)} {sync_action(s)}")
+        check("冲突: 远端未被推送", "local change" not in remote_log(bare))
+        write(os.path.join(rp.path, "a.txt"), "resolved\n")
+        g(rp.path, "add", "a.txt")
+        s = check_repo(rp, fetch=False)
+        check("冲突解决后: 显示提交并推送", sync_action(s) == ACT_COMMIT_PUSH and "合并未提交" in sync_text(s),
+              f"{sync_text(s)} {sync_action(s)}")
+        cs = list_changes(rp)
+        check("冲突解决后: 预填合并说明", cs.merging and cs.merge_msg.startswith("Merge")
+              and "#" not in cs.merge_msg, repr(cs.merge_msg))
+        r = commit_push_repo(rp, cs.merge_msg, [])
+        check("冲突解决后: 完成合并并推送", r.status == ST_PUSHED, f"{r.status} {r.message}")
+        check("冲突解决后: 远端内容", g(bare, "show", "main:a.txt") == "resolved")
+
+        # 只推送：已提交未推送
+        bare, seed = new_remote("c_push")
+        rp = cclone(bare, "c_push")
+        write(os.path.join(rp.path, "a.txt"), "x\n")
+        g(rp.path, "commit", "-q", "-am", "local only")
+        s = check_repo(rp, fetch=False)
+        check("推送: 显示推送", sync_action(s) == ACT_PUSH, sync_action(s))
+        r = commit_push_repo(rp)
+        check("推送: 已推送", r.status == ST_PUSHED and "local only" in remote_log(bare),
+              f"{r.status} {r.message}")
+
+        # 无上游：不提交、直接失败
+        bare, seed = new_remote("c_noup")
+        rp = cclone(bare, "c_noup")
+        g(rp.path, "checkout", "-q", "-b", "feature")
+        write(os.path.join(rp.path, "a.txt"), "x\n")
+        before = head(rp.path)
+        r = commit_push_repo(rp, "x", ["a.txt"])
+        check("提交推送: 无上游 -> 失败且未提交", r.status == ST_FAIL and head(rp.path) == before,
+              f"{r.status} {r.message}")
 
         out("\n== 扫描 ==")
         os.makedirs(os.path.join(work, "plain"))
