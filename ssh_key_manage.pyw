@@ -1,0 +1,1032 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+SshKeyManage —— 一键给多台 Linux 服务器配置 SSH 免密登录（Windows 端运行）。
+
+用法：
+  双击运行（GUI）   ssh_key_manage.pyw
+  自测              python ssh_key_manage.pyw --selftest
+
+流程（每台服务器）：
+  1. 本机没有专用密钥就生成一把 ed25519（~/.ssh/id_ed25519_sshkm，无口令，所有服务器共用）；
+  2. 用输入的密码登录一次，把公钥追加到服务器 ~/.ssh/authorized_keys（已存在则跳过）；
+  3. 在 ~/.ssh/config 的自动管理区写入 Host 条目（别名 + IP 都能匹配）；
+  4. 用 BatchMode（禁止密码）验证免密登录是否生效。
+
+只依赖 Python 标准库 + Windows 自带 OpenSSH（ssh.exe / ssh-keygen.exe）。
+密码只在内存中使用一次，通过 SSH_ASKPASS 交给 ssh，不落盘、不写日志、不出现在命令行。
+服务器记录按 IP 保存在 %APPDATA%\\SshKeyManage\\hosts.json（不含密码）。
+"""
+
+import json
+import os
+import queue
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+APP_NAME = "SshKeyManage"
+ASKPASS_ENV = "SSHKM_ASKPASS_PW"
+KEY_NAME = "id_ed25519_sshkm"
+MARK_BEGIN = "# >>> SshKeyManage BEGIN (managed by ssh_key_manage.pyw, do not edit) >>>"
+MARK_END = "# <<< SshKeyManage END <<<"
+SSH_TIMEOUT = 40
+CHECK_JOBS = 4
+
+ST_NONE = "未部署"
+ST_OK = "免密正常"
+ST_FAIL = "失败"
+ST_RUN = "进行中"
+
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+
+RE_HOST = re.compile(r"^[A-Za-z0-9.:\-]{1,253}$")
+RE_USER = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,31}\$?$")
+RE_ALIAS = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+RE_PUBKEY = re.compile(r"^(ssh-ed25519) ([A-Za-z0-9+/=]+)( [A-Za-z0-9_.@:\-]*)?$")
+
+
+def askpass_main(argv):
+    """被 ssh 通过 SSH_ASKPASS 调用：只对「密码」类提示返回环境变量里的密码。"""
+    prompt = " ".join(argv).lower()
+    pw = os.environ.get(ASKPASS_ENV)
+    if pw is None or not ("password" in prompt or "passphrase" in prompt or "密码" in prompt):
+        return 1
+    os.write(1, (pw + "\n").encode("utf-8"))
+    return 0
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--askpass":
+    sys.exit(askpass_main(sys.argv[2:]))
+
+try:
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+    from tkinter import font as tkfont
+except ImportError:
+    tk = None
+
+
+# ---------------------------------------------------------------------------
+# 路径与外部工具
+# ---------------------------------------------------------------------------
+
+class KmError(Exception):
+    pass
+
+
+def ssh_dir():
+    return os.path.join(os.path.expanduser("~"), ".ssh")
+
+
+def key_path():
+    return os.path.join(ssh_dir(), KEY_NAME)
+
+
+def ssh_config_path():
+    return os.path.join(ssh_dir(), "config")
+
+
+def store_path():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, APP_NAME, "hosts.json")
+
+
+def find_tool(name):
+    """优先用 Windows 自带 OpenSSH（与大多数工具读同一份 ~/.ssh/config），找不到再走 PATH。"""
+    if os.name == "nt":
+        sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+        p = os.path.join(sysroot, "System32", "OpenSSH", name + ".exe")
+        if os.path.isfile(p):
+            return p
+    p = shutil.which(name)
+    if p:
+        return p
+    raise KmError(f"找不到 {name}，请在「设置 → 系统 → 可选功能」安装 OpenSSH 客户端")
+
+
+def console_python():
+    """askpass 需要能写 stdout 的解释器，pythonw 换成同目录的 python.exe。"""
+    exe = sys.executable
+    d, b = os.path.split(exe)
+    if b.lower() == "pythonw.exe":
+        cand = os.path.join(d, "python.exe")
+        if os.path.isfile(cand):
+            return cand
+    return exe
+
+
+def _decode(data):
+    return (data or b"").decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def run(args, input_bytes=None, timeout=SSH_TIMEOUT, env=None):
+    """返回 (退出码, 输出)；超时退出码为 None。"""
+    try:
+        p = subprocess.run(args, input=input_bytes,
+                           stdin=None if input_bytes is not None else subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=timeout, env=env, creationflags=CREATE_NO_WINDOW)
+        return p.returncode, _decode(p.stdout)
+    except subprocess.TimeoutExpired as e:
+        return None, _decode(e.output) + f"\n(超过 {timeout} 秒未完成)"
+    except OSError as e:
+        return -1, f"无法启动 {args[0]}：{e}"
+
+
+# ---------------------------------------------------------------------------
+# 本机密钥
+# ---------------------------------------------------------------------------
+
+def key_comment():
+    raw = f"{os.environ.get('USERNAME', 'user')}@{socket.gethostname()}-sshkm"
+    return re.sub(r"[^A-Za-z0-9_.@\-]", "_", raw)
+
+
+def ensure_key(log=lambda s: None):
+    """确保专用密钥存在，返回公钥行。"""
+    priv = key_path()
+    pub = priv + ".pub"
+    keygen = find_tool("ssh-keygen")
+    if not os.path.exists(priv):
+        os.makedirs(ssh_dir(), exist_ok=True)
+        rc, out = run([keygen, "-q", "-t", "ed25519", "-N", "", "-C", key_comment(), "-f", priv], timeout=30)
+        if rc != 0 or not os.path.exists(priv):
+            raise KmError(f"生成密钥失败：{out.strip()}")
+        log(f"已生成本机密钥：{priv}")
+    if not os.path.exists(pub):
+        rc, out = run([keygen, "-y", "-P", "", "-f", priv], timeout=30)
+        if rc != 0:
+            raise KmError(f"无法从私钥导出公钥（私钥可能设置了口令）：{out.strip()}")
+        with open(pub, "w", encoding="ascii", newline="\n") as f:
+            f.write(out.strip() + "\n")
+    with open(pub, encoding="ascii", errors="replace") as f:
+        line = f.read().strip()
+    if not RE_PUBKEY.match(line):
+        raise KmError(f"公钥格式异常：{pub}")
+    return line
+
+
+def pubkey_body(line):
+    return line.split()[1]
+
+
+# ---------------------------------------------------------------------------
+# 远程脚本（通过 stdin 交给 `sh -s`，避免登录 shell 差异与引号转义）
+# ---------------------------------------------------------------------------
+
+def add_key_script(pub):
+    return f"""set -e
+umask 077
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+f="$HOME/.ssh/authorized_keys"
+touch "$f"
+chmod 600 "$f"
+if [ -n "$(find "$HOME" -maxdepth 0 -perm /022 2>/dev/null)" ]; then echo SSHKM_WARN_HOME; fi
+if grep -qF '{pubkey_body(pub)}' "$f"; then echo SSHKM_EXISTS; exit 0; fi
+if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then echo >> "$f"; fi
+printf '%s\\n' '{pub}' >> "$f"
+echo SSHKM_ADDED
+"""
+
+
+def remove_key_script(pub):
+    return f"""f="$HOME/.ssh/authorized_keys"
+if [ ! -f "$f" ]; then echo SSHKM_REMOVED; exit 0; fi
+t="$f.sshkm.$$"
+grep -vF '{pubkey_body(pub)}' "$f" > "$t"
+cat "$t" > "$f"
+rm -f "$t"
+echo SSHKM_REMOVED
+"""
+
+
+# ---------------------------------------------------------------------------
+# ssh 调用
+# ---------------------------------------------------------------------------
+
+ERROR_RULES = [
+    (("REMOTE HOST IDENTIFICATION HAS CHANGED", "Host key verification failed"),
+     "服务器主机指纹与本机记录不一致（服务器重装过，或存在中间人）。确认是自己的服务器后，点「清除旧指纹」再重试"),
+    (("Connection refused",), "连接被拒绝：端口不对，或服务器 sshd 没有运行"),
+    (("timed out", "Operation timed out", "超过"), "连接超时：IP/端口不通，或被安全组/防火墙拦截"),
+    (("Could not resolve hostname",), "无法解析主机名"),
+    (("No route to host", "Network is unreachable"), "网络不可达"),
+    (("kex_exchange_identification", "Connection reset", "Connection closed by"),
+     "连接被服务器断开（端口可能不是 ssh，或 IP 被 fail2ban 等封禁）"),
+    (("UNPROTECTED PRIVATE KEY FILE", "bad permissions"),
+     "本机私钥文件权限过宽，ssh 拒绝使用；请只保留当前用户对该文件的访问权限"),
+]
+
+
+def classify(out, mode):
+    for keys, msg in ERROR_RULES:
+        if any(k.lower() in out.lower() for k in keys):
+            return msg
+    if "Permission denied" in out:
+        if mode == "password":
+            if "Permission denied (publickey)" in out:
+                return "服务器禁用了密码登录，无法用密码推送公钥（需先在服务器上开启 PasswordAuthentication）"
+            return "密码错误，或该账号不允许密码登录（Ubuntu 默认 PermitRootLogin prohibit-password，禁止 root 用密码登录）"
+        return "密钥登录被拒绝：公钥未写入该账号，或服务器禁止该账号密钥登录"
+    tail = [l for l in out.strip().splitlines() if l.strip() and not l.startswith("Warning: Permanently added")]
+    return tail[-1].strip() if tail else "未知错误（无输出）"
+
+
+def ssh_common(h):
+    return ["-T", "-p", str(h["port"]),
+            "-o", "ConnectTimeout=10",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]
+
+
+def ssh_password(h, script, password):
+    """用密码登录执行脚本。密码经 SSH_ASKPASS 传入，不进命令行。"""
+    ssh = find_tool("ssh")
+    tmp = tempfile.mkdtemp(prefix="sshkm_")
+    cmd = os.path.join(tmp, "askpass.cmd")
+    try:
+        line = f'@"{console_python()}" "{os.path.abspath(__file__)}" --askpass %*\r\n'
+        with open(cmd, "w", encoding="mbcs" if os.name == "nt" else "utf-8", newline="") as f:
+            f.write(line)
+        env = dict(os.environ)
+        env.update({"SSH_ASKPASS": cmd, "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0",
+                    ASKPASS_ENV: password})
+        args = [ssh, *ssh_common(h),
+                "-o", "PubkeyAuthentication=no",
+                "-o", "PreferredAuthentications=password,keyboard-interactive",
+                "-o", "NumberOfPasswordPrompts=1",
+                f"{h['user']}@{h['ip']}", "sh -s"]
+        return run(args, input_bytes=script.encode("utf-8"), env=env)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def ssh_key(h, script=None, via_alias=False):
+    """只用专用密钥登录（BatchMode，绝不弹密码）。via_alias=True 时走 ~/.ssh/config 的别名，验证配置本身。"""
+    ssh = find_tool("ssh")
+    batch = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new", "-T"]
+    if via_alias:
+        args = [ssh, *batch, h["alias"]]
+    else:
+        args = [ssh, *ssh_common(h), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+                "-i", key_path(), f"{h['user']}@{h['ip']}"]
+    if script is None:
+        return run(args + ["echo SSHKM_OK"])
+    return run(args + ["sh -s"], input_bytes=script.encode("utf-8"))
+
+
+def known_hosts_name(h):
+    return h["ip"] if int(h["port"]) == 22 else f"[{h['ip']}]:{h['port']}"
+
+
+def clear_host_key(h):
+    keygen = find_tool("ssh-keygen")
+    return run([keygen, "-R", known_hosts_name(h)], timeout=15)
+
+
+# ---------------------------------------------------------------------------
+# ~/.ssh/config 自动管理区
+# ---------------------------------------------------------------------------
+
+def render_block(hosts):
+    lines = [MARK_BEGIN]
+    for h in sorted(hosts, key=lambda x: x["alias"]):
+        names = [h["alias"]] if h["alias"] == h["ip"] else [h["alias"], h["ip"]]
+        lines += [f"Host {' '.join(names)}",
+                  f"    HostName {h['ip']}",
+                  f"    Port {h['port']}",
+                  f"    User {h['user']}",
+                  f"    IdentityFile ~/.ssh/{KEY_NAME}",
+                  "    IdentitiesOnly yes",
+                  "    ServerAliveInterval 30",
+                  "    ServerAliveCountMax 3",
+                  ""]
+    lines.append(MARK_END)
+    return "\n".join(lines) + "\n"
+
+
+def strip_block(text):
+    """删掉旧的管理区，其余内容原样保留。"""
+    out, inside = [], False
+    for line in text.splitlines(keepends=True):
+        s = line.strip()
+        if s == MARK_BEGIN:
+            inside = True
+            continue
+        if inside:
+            if s == MARK_END:
+                inside = False
+            continue
+        out.append(line)
+    return "".join(out).lstrip("\r\n")
+
+
+def merge_config(old_text, hosts):
+    """管理区放在文件最前：ssh 配置「先匹配者优先」，避免被用户的 Host * 覆盖。"""
+    rest = strip_block(old_text)
+    if not hosts:
+        return rest
+    return render_block(hosts) + ("\n" + rest if rest else "")
+
+
+def write_ssh_config(hosts):
+    path = ssh_config_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    old = ""
+    if os.path.exists(path):
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            old = f.read()
+    new = merge_config(old, hosts)
+    if new == old:
+        return
+    if old and not os.path.exists(path + ".sshkm.bak"):
+        shutil.copyfile(path, path + ".sshkm.bak")   # 首次改动前留一份原始备份
+    tmp = path + ".sshkm.tmp"
+    with open(tmp, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        f.write(new)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------------------
+# 服务器记录（按 IP 保存，不含密码）
+# ---------------------------------------------------------------------------
+
+def validate(ip, port, user, alias):
+    ip, user, alias = ip.strip(), user.strip(), (alias or "").strip() or ip.strip()
+    if not RE_HOST.match(ip):
+        raise KmError("IP/主机名格式不正确")
+    try:
+        port = int(str(port).strip())
+    except ValueError:
+        raise KmError("端口必须是数字")
+    if not 1 <= port <= 65535:
+        raise KmError("端口范围 1-65535")
+    if not RE_USER.match(user):
+        raise KmError("用户名格式不正确")
+    if not RE_ALIAS.match(alias):
+        raise KmError("别名只能包含字母、数字、点、下划线、横线")
+    return ip, port, user, alias
+
+
+class Store:
+    def __init__(self, path=None):
+        self.path = path or store_path()
+        self.lock = threading.RLock()
+        self.hosts = {}
+        self.ui = {}
+        self._load()
+
+    def _load(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+            for ip, h in (data.get("hosts") or {}).items():
+                try:
+                    v = validate(ip, h.get("port", 22), h.get("user", ""), h.get("alias", ""))
+                except KmError:
+                    continue
+                self.hosts[v[0]] = {
+                    "ip": v[0], "port": v[1], "user": v[2], "alias": v[3],
+                    "deployed": bool(h.get("deployed")),
+                    "status": h.get("status") if h.get("status") in (ST_NONE, ST_OK, ST_FAIL) else ST_NONE,
+                    "message": str(h.get("message", ""))[:300],
+                    "checked_at": int(h.get("checked_at") or 0),
+                }
+            self.ui = data.get("ui") if isinstance(data.get("ui"), dict) else {}
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+
+    def save(self):
+        with self.lock:
+            data = {"hosts": self.hosts, "ui": self.ui}
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+
+    def get(self, ip):
+        with self.lock:
+            h = self.hosts.get(ip)
+            return dict(h) if h else None
+
+    def all(self):
+        with self.lock:
+            return [dict(h) for h in sorted(self.hosts.values(), key=lambda x: x["ip"])]
+
+    def upsert(self, ip, port, user, alias):
+        ip, port, user, alias = validate(ip, port, user, alias)
+        with self.lock:
+            for other in self.hosts.values():
+                if other["ip"] != ip and alias in (other["alias"], other["ip"]):
+                    raise KmError(f"别名「{alias}」已被 {other['ip']} 使用")
+            h = self.hosts.get(ip)
+            changed = h is not None and (h["port"], h["user"]) != (port, user)
+            if h is None:
+                h = {"ip": ip, "deployed": False, "status": ST_NONE, "message": "", "checked_at": 0}
+                self.hosts[ip] = h
+            h.update(port=port, user=user, alias=alias)
+            if changed:   # 换了端口/账号，之前的部署结论不再可信
+                h.update(deployed=False, status=ST_NONE, message="账号或端口已修改，需重新部署")
+            self.save()
+            self.sync_config()
+            return dict(h)
+
+    def update(self, ip, **kw):
+        with self.lock:
+            if ip in self.hosts:
+                self.hosts[ip].update(kw)
+                self.save()
+
+    def delete(self, ip):
+        with self.lock:
+            self.hosts.pop(ip, None)
+            self.save()
+            self.sync_config()
+
+    def sync_config(self):
+        with self.lock:
+            write_ssh_config([h for h in self.hosts.values() if h["deployed"]])
+
+
+# ---------------------------------------------------------------------------
+# 业务动作（工作线程里执行，log 只往队列里塞文本）
+# ---------------------------------------------------------------------------
+
+def do_deploy(store, ip, password, log):
+    h = store.get(ip)
+    tag = f"[{ip}]"
+    pub = ensure_key(log)
+    if password:
+        log(f"{tag} 使用密码登录 {h['user']}@{ip}:{h['port']}，写入公钥…")
+        rc, out = ssh_password(h, add_key_script(pub), password)
+        if "SSHKM_ADDED" in out:
+            log(f"{tag} 公钥已追加到 ~/.ssh/authorized_keys")
+        elif "SSHKM_EXISTS" in out:
+            log(f"{tag} 服务器上已有该公钥，跳过追加")
+        else:
+            raise KmError(classify(out, "password"))
+        if "SSHKM_WARN_HOME" in out:
+            log(f"{tag} 警告：服务器家目录对组/其他用户可写，sshd 的 StrictModes 可能拒绝密钥登录（可在服务器执行 chmod 755 ~）")
+    else:
+        log(f"{tag} 未填写密码，只检测现有密钥能否登录…")
+    store.update(ip, deployed=True)
+    store.sync_config()
+    rc, out = ssh_key(store.get(ip), via_alias=True)
+    if rc == 0 and "SSHKM_OK" in out:
+        store.update(ip, status=ST_OK, message="免密登录已生效", checked_at=int(time.time()))
+        log(f"{tag} 验证通过：现在可以直接 ssh {h['alias']}")
+        return
+    reason = classify(out, "key")
+    if not password:
+        store.update(ip, deployed=False)
+        store.sync_config()
+        reason = "密钥登录不可用，请填写密码后再部署（" + reason + "）"
+    else:
+        reason = "公钥已写入但密钥登录验证失败：" + reason
+    raise KmError(reason)
+
+
+def do_check(store, ip):
+    h = store.get(ip)
+    rc, out = ssh_key(h, via_alias=h["deployed"])
+    if rc == 0 and "SSHKM_OK" in out:
+        return True, "免密登录正常"
+    return False, classify(out, "key")
+
+
+def do_remove(store, ip, password, log):
+    h = store.get(ip)
+    pub = ensure_key()
+    if password:
+        rc, out = ssh_password(h, remove_key_script(pub), password)
+        mode = "password"
+    else:
+        rc, out = ssh_key(h, remove_key_script(pub))
+        mode = "key"
+    if "SSHKM_REMOVED" not in out:
+        raise KmError(classify(out, mode))
+    store.update(ip, deployed=False, status=ST_NONE, message="已从服务器移除公钥", checked_at=int(time.time()))
+    store.sync_config()
+    log(f"[{ip}] 已从服务器 authorized_keys 移除本机公钥，并删除本机 ssh 配置条目")
+
+
+# ---------------------------------------------------------------------------
+# GUI
+# ---------------------------------------------------------------------------
+
+def set_dpi_awareness():
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def fmt_time(ts):
+    return time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else ""
+
+
+class App:
+    COLS = (("ip", "IP", 140), ("port", "端口", 60), ("user", "用户", 90), ("alias", "别名（ssh 名称）", 150),
+            ("status", "状态", 80), ("checked", "最后检测", 90), ("message", "说明", 360))
+
+    def __init__(self):
+        set_dpi_awareness()
+        self.root = tk.Tk()
+        self.root.title("SSH 免密登录管理")
+        self.scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        self.store = Store()
+        w = int(self.store.ui.get("width") or 1080)
+        hgt = int(self.store.ui.get("height") or 640)
+        self.root.geometry(f"{self.px(max(800, w))}x{self.px(max(480, hgt))}")
+        self.root.minsize(self.px(800), self.px(480))
+        self.events = queue.Queue()
+        self.busy = False
+        self.running = set()
+        self._setup_style()
+        self._build()
+        self.refresh()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.after(100, self._poll)
+        self._show_env()
+
+    def px(self, v):
+        return int(v * self.scale)
+
+    def _setup_style(self):
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
+            try:
+                tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=9)
+            except Exception:
+                pass
+        style = ttk.Style(self.root)
+        if "vista" in style.theme_names():
+            style.theme_use("vista")
+        lh = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+        style.configure("Treeview", rowheight=int(lh * 1.6))
+
+    def _build(self):
+        pad = self.px(6)
+        form = ttk.LabelFrame(self.root, text="服务器信息（按 IP 保存；密码只用于本次推送公钥，不会保存）")
+        form.pack(fill="x", padx=pad, pady=(pad, 0))
+        self.v_ip, self.v_port = tk.StringVar(), tk.StringVar(value="22")
+        self.v_user, self.v_alias, self.v_pw = tk.StringVar(value="root"), tk.StringVar(), tk.StringVar()
+        fields = (("IP", self.v_ip, 18, {}), ("端口", self.v_port, 6, {}), ("用户", self.v_user, 12, {}),
+                  ("别名(可空)", self.v_alias, 16, {}), ("密码", self.v_pw, 18, {"show": "●"}))
+        for i, (label, var, width, kw) in enumerate(fields):
+            ttk.Label(form, text=label).grid(row=0, column=i * 2, padx=(pad, 2), pady=pad, sticky="e")
+            e = ttk.Entry(form, textvariable=var, width=width, **kw)
+            e.grid(row=0, column=i * 2 + 1, pady=pad, sticky="w")
+            if label == "IP":
+                self.e_ip = e
+            if label == "密码":
+                e.bind("<Return>", lambda _e: self.save_and_deploy())
+        btns = ttk.Frame(form)
+        btns.grid(row=1, column=0, columnspan=10, sticky="w", padx=pad, pady=(0, pad))
+        self.b_deploy = ttk.Button(btns, text="保存并配置免密", command=self.save_and_deploy)
+        self.b_deploy.pack(side="left")
+        self.b_save = ttk.Button(btns, text="仅保存", command=self.save_only)
+        self.b_save.pack(side="left", padx=(pad, 0))
+        ttk.Button(btns, text="清空表单", command=self.clear_form).pack(side="left", padx=(pad, 0))
+        ttk.Label(btns, text="提示：别名留空则用 IP；多台服务器密码相同时，可多选后点下方「部署选中」一次完成。",
+                  foreground="#666").pack(side="left", padx=(pad * 2, 0))
+
+        bar = ttk.Frame(self.root)
+        bar.pack(fill="x", padx=pad, pady=(pad, 0))
+        self.action_buttons = []
+        for text, cmd in (("部署选中（用上方密码）", self.deploy_selected), ("检测选中", self.check_selected),
+                          ("全部检测", self.check_all), ("打开终端连接", self.open_terminal),
+                          ("复制 ssh 命令", self.copy_cmd), ("清除旧指纹", self.clear_fingerprint),
+                          ("从服务器移除公钥", self.remove_selected), ("删除记录", self.delete_selected)):
+            b = ttk.Button(bar, text=text, command=cmd)
+            b.pack(side="left", padx=(0, pad))
+            self.action_buttons.append(b)
+
+        mid = ttk.PanedWindow(self.root, orient="vertical")
+        mid.pack(fill="both", expand=True, padx=pad, pady=pad)
+        tf = ttk.Frame(mid)
+        self.tree = ttk.Treeview(tf, columns=[c[0] for c in self.COLS], show="headings", selectmode="extended")
+        for key, title, width in self.COLS:
+            self.tree.heading(key, text=title)
+            self.tree.column(key, width=self.px(width), stretch=(key == "message"), anchor="w")
+        sb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.tag_configure("ok", foreground="#1a7f37")
+        self.tree.tag_configure("bad", foreground="#cf222e")
+        self.tree.tag_configure("run", foreground="#0969da")
+        self.tree.tag_configure("muted", foreground="#888")
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.tree.bind("<Double-1>", lambda _e: self.open_terminal())
+        mid.add(tf, weight=3)
+
+        lf = ttk.LabelFrame(mid, text="日志")
+        self.log_text = tk.Text(lf, height=8, wrap="word", font=("Consolas", 10), state="disabled")
+        lsb = ttk.Scrollbar(lf, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=lsb.set)
+        self.log_text.pack(side="left", fill="both", expand=True)
+        lsb.pack(side="right", fill="y")
+        mid.add(lf, weight=1)
+
+        self.status = tk.StringVar()
+        ttk.Label(self.root, textvariable=self.status, anchor="w", foreground="#555").pack(fill="x", padx=pad, pady=(0, pad))
+
+    # ---- 工具方法 ----
+    def _show_env(self):
+        try:
+            ssh = find_tool("ssh")
+        except KmError as e:
+            ssh = str(e)
+        self.status.set(f"密钥：{key_path()}    ssh：{ssh}    配置：{ssh_config_path()}")
+
+    def log(self, text):
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", time.strftime("%H:%M:%S ") + text + "\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def refresh(self):
+        sel = set(self.tree.selection())
+        self.tree.delete(*self.tree.get_children())
+        for h in self.store.all():
+            ip = h["ip"]
+            status = ST_RUN if ip in self.running else h["status"]
+            tag = {ST_OK: "ok", ST_FAIL: "bad", ST_RUN: "run"}.get(status, "muted")
+            self.tree.insert("", "end", iid=ip, tags=(tag,), values=(
+                ip, h["port"], h["user"], h["alias"], status, fmt_time(h["checked_at"]),
+                "进行中…" if ip in self.running else h["message"]))
+        keep = [i for i in sel if self.tree.exists(i)]
+        if keep:
+            self.tree.selection_set(keep)
+
+    def selected(self, need=True):
+        ips = list(self.tree.selection())
+        if need and not ips:
+            messagebox.showinfo("提示", "请先在列表中选中服务器（可按住 Ctrl/Shift 多选）", parent=self.root)
+        return ips
+
+    def _on_select(self, _e=None):
+        ips = self.tree.selection()
+        if len(ips) == 1:
+            h = self.store.get(ips[0])
+            if h:
+                self.v_ip.set(h["ip"])
+                self.v_port.set(str(h["port"]))
+                self.v_user.set(h["user"])
+                self.v_alias.set("" if h["alias"] == h["ip"] else h["alias"])
+
+    def clear_form(self):
+        self.v_ip.set("")
+        self.v_port.set("22")
+        self.v_user.set("root")
+        self.v_alias.set("")
+        self.v_pw.set("")
+        self.tree.selection_remove(*self.tree.selection())
+        self.e_ip.focus_set()
+
+    def _set_busy(self, busy):
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        for b in [self.b_deploy, self.b_save] + self.action_buttons:
+            b.configure(state=state)
+
+    def _start(self, ips, worker, title):
+        if self.busy:
+            return
+        self._set_busy(True)
+        self.running = set(ips)
+        self.refresh()
+        self.log(f"—— {title} ——")
+
+        def wrap():
+            try:
+                worker()
+            except Exception as e:   # 兜底：工作线程异常不能拖垮界面
+                self.events.put(("log", f"内部错误：{e}"))
+            finally:
+                self.events.put(("done", None))
+        threading.Thread(target=wrap, daemon=True).start()
+
+    def _save_form(self):
+        try:
+            h = self.store.upsert(self.v_ip.get(), self.v_port.get(), self.v_user.get(), self.v_alias.get())
+        except KmError as e:
+            messagebox.showerror("输入有误", str(e), parent=self.root)
+            return None
+        except OSError as e:
+            messagebox.showerror("保存失败", str(e), parent=self.root)
+            return None
+        self.refresh()
+        self.tree.selection_set([h["ip"]])
+        self.tree.see(h["ip"])
+        return h
+
+    # ---- 动作 ----
+    def save_only(self):
+        h = self._save_form()
+        if h:
+            self.log(f"[{h['ip']}] 已保存（{h['user']}@{h['ip']}:{h['port']}，别名 {h['alias']}）")
+
+    def save_and_deploy(self):
+        if self.busy:
+            return
+        h = self._save_form()
+        if h:
+            self._deploy([h["ip"]])
+
+    def deploy_selected(self):
+        ips = self.selected()
+        if ips:
+            self._deploy(ips)
+
+    def _deploy(self, ips):
+        password = self.v_pw.get()
+        self.v_pw.set("")
+
+        def worker():
+            for ip in ips:
+                try:
+                    do_deploy(self.store, ip, password, lambda s: self.events.put(("log", s)))
+                except KmError as e:
+                    self.store.update(ip, status=ST_FAIL, message=str(e), checked_at=int(time.time()))
+                    self.events.put(("log", f"[{ip}] 失败：{e}"))
+                except OSError as e:
+                    self.store.update(ip, status=ST_FAIL, message=f"本机文件操作失败：{e}")
+                    self.events.put(("log", f"[{ip}] 本机文件操作失败：{e}"))
+                self.events.put(("row_done", ip))
+        self._start(ips, worker, f"配置免密（{len(ips)} 台）")
+
+    def check_selected(self):
+        ips = self.selected()
+        if ips:
+            self._check(ips)
+
+    def check_all(self):
+        ips = [h["ip"] for h in self.store.all()]
+        if ips:
+            self._check(ips)
+
+    def _check(self, ips):
+        def one(ip):
+            try:
+                ok, msg = do_check(self.store, ip)
+            except KmError as e:
+                ok, msg = False, str(e)
+            self.store.update(ip, status=ST_OK if ok else (ST_FAIL if self.store.get(ip)["deployed"] else ST_NONE),
+                              message=msg, checked_at=int(time.time()))
+            self.events.put(("log", f"[{ip}] {'正常' if ok else '不可用'}：{msg}"))
+            self.events.put(("row_done", ip))
+
+        def worker():
+            with ThreadPoolExecutor(max_workers=CHECK_JOBS) as ex:
+                list(ex.map(one, ips))
+        self._start(ips, worker, f"检测免密登录（{len(ips)} 台）")
+
+    def remove_selected(self):
+        ips = self.selected()
+        if not ips:
+            return
+        if not messagebox.askyesno("确认", f"将从 {len(ips)} 台服务器的 authorized_keys 中删除本机公钥，"
+                                         "并删除本机 ssh 配置条目。之后再登录需要密码。\n\n"
+                                         "（密码框有内容则用密码登录执行，否则用现有密钥）\n继续？", parent=self.root):
+            return
+        password = self.v_pw.get()
+        self.v_pw.set("")
+
+        def worker():
+            for ip in ips:
+                try:
+                    do_remove(self.store, ip, password, lambda s: self.events.put(("log", s)))
+                except KmError as e:
+                    self.store.update(ip, status=ST_FAIL, message=f"移除失败：{e}")
+                    self.events.put(("log", f"[{ip}] 移除失败：{e}"))
+                self.events.put(("row_done", ip))
+        self._start(ips, worker, "移除服务器公钥")
+
+    def delete_selected(self):
+        ips = self.selected()
+        if not ips:
+            return
+        if not messagebox.askyesno("确认", f"删除 {len(ips)} 条记录及其本机 ssh 配置条目？\n"
+                                         "不会改动服务器；如需同时撤销服务器上的公钥，请先点「从服务器移除公钥」。",
+                                   parent=self.root):
+            return
+        for ip in ips:
+            try:
+                self.store.delete(ip)
+                self.log(f"[{ip}] 已删除记录")
+            except OSError as e:
+                self.log(f"[{ip}] 删除失败：{e}")
+        self.refresh()
+
+    def clear_fingerprint(self):
+        ips = self.selected()
+        if not ips:
+            return
+        if not messagebox.askyesno("确认", "清除本机 known_hosts 中这些服务器的旧指纹？\n"
+                                         "仅在确认服务器是重装/换机导致指纹变化时使用；若无法解释指纹变化，可能存在中间人攻击。",
+                                   parent=self.root):
+            return
+        for ip in ips:
+            h = self.store.get(ip)
+            try:
+                rc, out = clear_host_key(h)
+                self.log(f"[{ip}] 清除指纹 {known_hosts_name(h)}：{'完成' if rc == 0 else out.strip()}")
+            except KmError as e:
+                self.log(f"[{ip}] {e}")
+
+    def _ssh_target(self, h):
+        return h["alias"] if h["deployed"] else f"{h['user']}@{h['ip']} -p {h['port']}"
+
+    def copy_cmd(self):
+        ips = self.selected()
+        if not ips:
+            return
+        text = "\n".join("ssh " + self._ssh_target(self.store.get(ip)) for ip in ips)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.log(f"已复制：{text.replace(chr(10), ' ; ')}")
+
+    def open_terminal(self):
+        ips = self.selected()
+        if not ips:
+            return
+        try:
+            ssh = find_tool("ssh")
+        except KmError as e:
+            messagebox.showerror("错误", str(e), parent=self.root)
+            return
+        for ip in ips[:5]:
+            h = self.store.get(ip)
+            args = [ssh, h["alias"]] if h["deployed"] else [ssh, "-p", str(h["port"]), f"{h['user']}@{h['ip']}"]
+            try:
+                subprocess.Popen(args, creationflags=CREATE_NEW_CONSOLE)
+            except OSError as e:
+                self.log(f"[{ip}] 打开终端失败：{e}")
+
+    # ---- 事件循环 ----
+    def _poll(self):
+        try:
+            while True:
+                kind, data = self.events.get_nowait()
+                if kind == "log":
+                    self.log(data)
+                elif kind == "row_done":
+                    self.running.discard(data)
+                    self.refresh()
+                elif kind == "done":
+                    self.running.clear()
+                    self._set_busy(False)
+                    self.refresh()
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll)
+
+    def on_close(self):
+        try:
+            self.store.ui.update(width=int(self.root.winfo_width() / self.scale),
+                                 height=int(self.root.winfo_height() / self.scale))
+            self.store.save()
+        except Exception:
+            pass
+        self.root.destroy()
+
+    def run(self):
+        self.root.mainloop()
+
+
+# ---------------------------------------------------------------------------
+# 自测：不连任何服务器，只验证本机可验证的部分
+# ---------------------------------------------------------------------------
+
+def selftest():
+    global ssh_dir
+    failures = []
+
+    def check(name, cond):
+        print(("PASS " if cond else "FAIL ") + name)
+        if not cond:
+            failures.append(name)
+
+    tmp = tempfile.mkdtemp(prefix="sshkm_test_")
+    real_ssh_dir = ssh_dir
+    ssh_dir = lambda: os.path.join(tmp, ".ssh")  # noqa: E731
+    try:
+        # 1. 输入校验
+        check("validate ok", validate(" 10.0.0.1 ", "2222", "root", "") == ("10.0.0.1", 2222, "root", "10.0.0.1"))
+        for bad in (("1.1.1.1;rm", 22, "root", ""), ("1.1.1.1", 70000, "root", ""), ("1.1.1.1", 22, "ro ot", ""),
+                    ("1.1.1.1", 22, "root", "a b")):
+            try:
+                validate(*bad)
+                check(f"validate reject {bad}", False)
+            except KmError:
+                check(f"validate reject {bad}", True)
+
+        # 2. 生成密钥
+        pub = ensure_key()
+        check("keygen", RE_PUBKEY.match(pub) is not None and os.path.exists(key_path()))
+        check("keygen idempotent", ensure_key() == pub)
+
+        # 3. ssh config 管理区：保留用户内容、幂等、放在最前、删除干净
+        user_cfg = "Host *\n    ServerAliveInterval 60\n\nHost old\n    HostName 1.2.3.4\n"
+        hosts = [{"ip": "10.0.0.1", "port": 22, "user": "root", "alias": "web1"},
+                 {"ip": "10.0.0.2", "port": 2222, "user": "ubuntu", "alias": "10.0.0.2"}]
+        merged = merge_config(user_cfg, hosts)
+        check("config prepended", merged.startswith(MARK_BEGIN))
+        check("config keeps user", merged.endswith(user_cfg))
+        check("config idempotent", merge_config(merged, hosts) == merged)
+        check("config host line", "Host web1 10.0.0.1\n" in merged and "Host 10.0.0.2\n" in merged)
+        check("config remove", merge_config(merged, []) == user_cfg)
+        os.makedirs(ssh_dir(), exist_ok=True)
+        with open(ssh_config_path(), "w", encoding="utf-8") as f:
+            f.write(user_cfg)
+        write_ssh_config(hosts)
+        with open(ssh_config_path(), encoding="utf-8") as f:
+            check("config file written", f.read() == merged)
+        check("config backup", os.path.exists(ssh_config_path() + ".sshkm.bak"))
+        ssh = find_tool("ssh")
+        rc, out = run([ssh, "-G", "-F", ssh_config_path(), "web1"], timeout=15)
+        check("ssh -G parses alias", rc == 0 and "hostname 10.0.0.1" in out and "identitiesonly yes" in out)
+        rc, out = run([ssh, "-G", "-F", ssh_config_path(), "10.0.0.2"], timeout=15)
+        check("ssh -G parses ip", rc == 0 and "port 2222" in out and "user ubuntu" in out)
+
+        # 4. Store：按 IP 保存、不含密码、别名冲突、改账号后重置部署状态
+        st = Store(os.path.join(tmp, "hosts.json"))
+        st.upsert("10.0.0.1", 22, "root", "web1")
+        try:
+            st.upsert("10.0.0.3", 22, "root", "web1")
+            check("alias conflict", False)
+        except KmError:
+            check("alias conflict", True)
+        st.update("10.0.0.1", deployed=True, status=ST_OK)
+        st.upsert("10.0.0.1", 22, "ubuntu", "web1")
+        check("user change resets", st.get("10.0.0.1")["deployed"] is False)
+        with open(st.path, encoding="utf-8") as f:
+            check("no password stored", "password" not in f.read().lower())
+        check("store reload", Store(st.path).get("10.0.0.1")["user"] == "ubuntu")
+
+        # 5. askpass：用带口令的私钥驱动 Windows ssh-keygen 走 SSH_ASKPASS，验证密码传递链路
+        enc = os.path.join(tmp, "enc_key")
+        secret = 'p@ss w"d 中文'
+        keygen = find_tool("ssh-keygen")
+        rc, _ = run([keygen, "-q", "-t", "ed25519", "-N", secret, "-C", "t", "-f", enc], timeout=30)
+        cmd = os.path.join(tmp, "askpass.cmd")
+        with open(cmd, "w", encoding="mbcs" if os.name == "nt" else "utf-8", newline="") as f:
+            f.write(f'@"{console_python()}" "{os.path.abspath(__file__)}" --askpass %*\r\n')
+        env = dict(os.environ, SSH_ASKPASS=cmd, SSH_ASKPASS_REQUIRE="force", DISPLAY=":0")
+        env[ASKPASS_ENV] = secret
+        rc2, out = run([keygen, "-y", "-f", enc], env=env, timeout=30)
+        check("askpass passes password", rc == 0 and rc2 == 0 and out.startswith("ssh-ed25519"))
+        env[ASKPASS_ENV] = "wrong"
+        rc3, _ = run([keygen, "-y", "-f", enc], env=env, timeout=30)
+        check("askpass wrong password fails", rc3 != 0)
+
+        # 6. 远程脚本里不能出现会破坏单引号的字符
+        check("script quoting", "'" not in pub and add_key_script(pub).count("'") == 6)
+
+        # 7. 错误分类
+        check("classify hostkey", "指纹" in classify("@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@", "key"))
+        check("classify pw", "密码错误" in classify("root@1.1.1.1: Permission denied (publickey,password).", "password"))
+        check("classify refused", "拒绝" in classify("ssh: connect to host 1.1.1.1 port 22: Connection refused", "key"))
+
+        # 8. 连接不存在的端口：应快速失败且不挂起
+        h = {"ip": "127.0.0.1", "port": 1, "user": "root", "alias": "x"}
+        rc, out = ssh_password(h, "echo hi\n", "x")
+        check("unreachable fails fast", rc not in (0, None) and "拒绝" in classify(out, "password"))
+    finally:
+        ssh_dir = real_ssh_dir
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("ALL PASS" if not failures else f"{len(failures)} FAILED")
+    return 1 if failures else 0
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--selftest":
+        return selftest()
+    if tk is None:
+        print("未找到 tkinter，无法启动图形界面")
+        return 2
+    App().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

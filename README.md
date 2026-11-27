@@ -92,3 +92,14 @@ python batch_git_pull.pyw --selftest
 ## License
 
 [MIT](LICENSE)
+
+## 附带工具：SSH 免密登录管理（ssh_key_manage.pyw）
+
+双击 `ssh_key_manage.pyw`，填写 IP / 端口 / 用户 / 密码，点「保存并配置免密」即可：
+
+1. 本机生成专用密钥 `~/.ssh/id_ed25519_sshkm`（已存在则复用，所有服务器共用）；
+2. 用密码登录一次，把公钥追加到服务器 `~/.ssh/authorized_keys`；
+3. 在 `~/.ssh/config` 顶部的自动管理区写入 `Host 别名 IP` 条目；
+4. 用禁止密码的方式验证免密登录是否生效。
+
+服务器记录按 IP 保存在 `%APPDATA%\SshKeyManage\hosts.json`，**不保存密码**。多台服务器密码相同时可多选后点「部署选中」。
