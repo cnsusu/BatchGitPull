@@ -79,7 +79,15 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 class KmError(Exception):
-    pass
+    def __init__(self, msg, raw=""):
+        super().__init__(msg)
+        self.raw = raw            # ssh 原始输出（不含密码），用于日志排查
+
+
+class HostKeyChanged(KmError):
+    def __init__(self, msg, raw="", fingerprint=""):
+        super().__init__(msg, raw)
+        self.fingerprint = fingerprint
 
 
 def ssh_dir():
@@ -142,6 +150,112 @@ def run(args, input_bytes=None, timeout=SSH_TIMEOUT, env=None):
 
 
 # ---------------------------------------------------------------------------
+# 本机文件权限：Windows OpenSSH 要求私钥 / ~/.ssh/config 不能被其他用户访问
+# ---------------------------------------------------------------------------
+
+FIXED_MARK = "SSHKM_FIXED_ACL "
+_sid_cache = []
+
+
+def current_user_sid():
+    if not _sid_cache:
+        rc, out = run(["whoami", "/user", "/fo", "csv", "/nh"], timeout=15)
+        m = re.search(r"S-1-5-[0-9\-]+", out or "")
+        if not m:
+            raise KmError("无法获取当前 Windows 用户 SID", out)
+        _sid_cache.append(m.group(0))
+    return _sid_cache[0]
+
+
+def secure_file(path):
+    """文件 ACL 改为「仅当前用户 + SYSTEM 完全控制、禁用继承」，属主尽量设为当前用户。"""
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+        return
+    import ctypes
+    from ctypes import wintypes
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    adv.GetSecurityDescriptorDacl.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+                                              ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL)]
+    adv.GetSecurityDescriptorOwner.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+                                               ctypes.POINTER(wintypes.BOOL)]
+    adv.SetNamedSecurityInfoW.argtypes = [wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p,
+                                          ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    adv.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    sid = current_user_sid()
+    sd = ctypes.c_void_p()
+    if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)", 1, ctypes.byref(sd), None):
+        raise KmError(f"构造权限描述失败（错误码 {ctypes.get_last_error()}）")
+    try:
+        present, defaulted = wintypes.BOOL(), wintypes.BOOL()
+        dacl, owner = ctypes.c_void_p(), ctypes.c_void_p()
+        adv.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted))
+        adv.GetSecurityDescriptorOwner(sd, ctypes.byref(owner), ctypes.byref(defaulted))
+        OWNER, DACL, PROTECTED = 0x1, 0x4, 0x80000000
+        rc = adv.SetNamedSecurityInfoW(path, 1, OWNER | DACL | PROTECTED, owner, None, dacl, None)
+        if rc != 0:   # 没有改属主的权限时，只改 DACL
+            rc = adv.SetNamedSecurityInfoW(path, 1, DACL | PROTECTED, None, None, dacl, None)
+        if rc != 0:
+            raise KmError(f"修改文件权限失败（错误码 {rc}）：{path}")
+    finally:
+        k32.LocalFree(sd)
+
+
+PERM_PATTERNS = (re.compile(r"Permissions for '([^']+)' are too open"),
+                 re.compile(r"Bad permissions\..*? on file (.+?)\.?\s*$", re.M),
+                 re.compile(r"Bad owner or permissions on (.+?)\s*$", re.M))
+
+
+def _norm(p):
+    return os.path.normcase(os.path.abspath(p.strip().strip("'\"").replace("\\\\", "\\").replace("/", "\\")
+                                            if os.name == "nt" else p.strip()))
+
+
+def perm_complaints(out):
+    """ssh 输出中被指出权限过宽、且位于 ~/.ssh 下的文件。"""
+    base = _norm(ssh_dir()) + os.sep
+    found = []
+    for pat in PERM_PATTERNS:
+        for m in pat.finditer(out or ""):
+            p = _norm(m.group(1))
+            if p.startswith(base) and os.path.isfile(p) and p not in found:
+                found.append(p)
+    return found
+
+
+def run_ssh(args, input_bytes=None, env=None):
+    """运行 ssh；若因 ~/.ssh 下文件权限过宽被拒，自动收紧权限后重试一次。"""
+    rc, out = run(args, input_bytes=input_bytes, env=env)
+    fixed = []
+    for p in perm_complaints(out):
+        try:
+            secure_file(p)
+            fixed.append(p)
+        except KmError:
+            pass
+    if fixed:
+        rc, out = run(args, input_bytes=input_bytes, env=env)
+        out = "".join(f"{FIXED_MARK}{p}\n" for p in fixed) + out
+    return rc, out
+
+
+def raw_tail(out, n=8):
+    lines = [l.rstrip() for l in (out or "").splitlines()]
+    lines = [l for l in lines if l.strip() and not l.startswith(("@", FIXED_MARK, "Warning: Permanently added"))
+             and not l.startswith("SSHKM_")]
+    return "\n".join(lines[-n:])
+
+
+def fixed_paths(out):
+    return [l[len(FIXED_MARK):] for l in (out or "").splitlines() if l.startswith(FIXED_MARK)]
+
+
+# ---------------------------------------------------------------------------
 # 本机密钥
 # ---------------------------------------------------------------------------
 
@@ -167,6 +281,10 @@ def ensure_key(log=lambda s: None):
             raise KmError(f"无法从私钥导出公钥（私钥可能设置了口令）：{out.strip()}")
         with open(pub, "w", encoding="ascii", newline="\n") as f:
             f.write(out.strip() + "\n")
+    try:
+        secure_file(priv)   # 生成的或已有的私钥都确保只有当前用户可读，否则 Windows OpenSSH 拒用
+    except (KmError, OSError) as e:
+        log(f"警告：无法收紧私钥权限（{e}），若 ssh 报权限过宽请手动处理")
     with open(pub, encoding="ascii", errors="replace") as f:
         line = f.read().strip()
     if not RE_PUBKEY.match(line):
@@ -222,9 +340,19 @@ ERROR_RULES = [
     (("No route to host", "Network is unreachable"), "网络不可达"),
     (("kex_exchange_identification", "Connection reset", "Connection closed by"),
      "连接被服务器断开（端口可能不是 ssh，或 IP 被 fail2ban 等封禁）"),
-    (("UNPROTECTED PRIVATE KEY FILE", "bad permissions"),
-     "本机私钥文件权限过宽，ssh 拒绝使用；请只保留当前用户对该文件的访问权限"),
+    (("UNPROTECTED PRIVATE KEY FILE", "bad permissions", "Bad owner or permissions"),
+     "本机 ~/.ssh 下的文件权限过宽，ssh 拒绝使用（自动修复未成功，具体文件见日志里的 ssh 原始输出）"),
 ]
+RE_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/=]+")
+
+
+def ssh_failure(out, mode):
+    msg = classify(out, mode)
+    raw = raw_tail(out)
+    if "REMOTE HOST IDENTIFICATION HAS CHANGED" in out:
+        m = RE_FINGERPRINT.search(out)
+        return HostKeyChanged(msg, raw, m.group(0) if m else "")
+    return KmError(msg, raw)
 
 
 def classify(out, mode):
@@ -265,7 +393,7 @@ def ssh_password(h, script, password):
                 "-o", "PreferredAuthentications=password,keyboard-interactive",
                 "-o", "NumberOfPasswordPrompts=1",
                 f"{h['user']}@{h['ip']}", "sh -s"]
-        return run(args, input_bytes=script.encode("utf-8"), env=env)
+        return run_ssh(args, input_bytes=script.encode("utf-8"), env=env)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -280,8 +408,8 @@ def ssh_key(h, script=None, via_alias=False):
         args = [ssh, *ssh_common(h), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
                 "-i", key_path(), f"{h['user']}@{h['ip']}"]
     if script is None:
-        return run(args + ["echo SSHKM_OK"])
-    return run(args + ["sh -s"], input_bytes=script.encode("utf-8"))
+        return run_ssh(args + ["echo SSHKM_OK"])
+    return run_ssh(args + ["sh -s"], input_bytes=script.encode("utf-8"))
 
 
 def known_hosts_name(h):
@@ -464,6 +592,11 @@ class Store:
 # 业务动作（工作线程里执行，log 只往队列里塞文本）
 # ---------------------------------------------------------------------------
 
+def _log_fixed(out, tag, log):
+    for p in fixed_paths(out):
+        log(f"{tag} 已自动收紧本机文件权限（仅当前用户可访问）：{p}")
+
+
 def do_deploy(store, ip, password, log):
     h = store.get(ip)
     tag = f"[{ip}]"
@@ -471,12 +604,13 @@ def do_deploy(store, ip, password, log):
     if password:
         log(f"{tag} 使用密码登录 {h['user']}@{ip}:{h['port']}，写入公钥…")
         rc, out = ssh_password(h, add_key_script(pub), password)
+        _log_fixed(out, tag, log)
         if "SSHKM_ADDED" in out:
             log(f"{tag} 公钥已追加到 ~/.ssh/authorized_keys")
         elif "SSHKM_EXISTS" in out:
             log(f"{tag} 服务器上已有该公钥，跳过追加")
         else:
-            raise KmError(classify(out, "password"))
+            raise ssh_failure(out, "password")
         if "SSHKM_WARN_HOME" in out:
             log(f"{tag} 警告：服务器家目录对组/其他用户可写，sshd 的 StrictModes 可能拒绝密钥登录（可在服务器执行 chmod 755 ~）")
     else:
@@ -484,39 +618,42 @@ def do_deploy(store, ip, password, log):
     store.update(ip, deployed=True)
     store.sync_config()
     rc, out = ssh_key(store.get(ip), via_alias=True)
+    _log_fixed(out, tag, log)
     if rc == 0 and "SSHKM_OK" in out:
         store.update(ip, status=ST_OK, message="免密登录已生效", checked_at=int(time.time()))
         log(f"{tag} 验证通过：现在可以直接 ssh {h['alias']}")
         return
-    reason = classify(out, "key")
+    err = ssh_failure(out, "key")
+    if isinstance(err, HostKeyChanged):
+        raise err
     if not password:
         store.update(ip, deployed=False)
         store.sync_config()
-        reason = "密钥登录不可用，请填写密码后再部署（" + reason + "）"
-    else:
-        reason = "公钥已写入但密钥登录验证失败：" + reason
-    raise KmError(reason)
+        raise KmError(f"密钥登录不可用，请填写密码后再部署（{err}）", err.raw)
+    raise KmError(f"公钥已写入但密钥登录验证失败：{err}", err.raw)
 
 
 def do_check(store, ip):
+    """返回 (是否正常, 说明, 原始输出摘要)。"""
     h = store.get(ip)
     rc, out = ssh_key(h, via_alias=h["deployed"])
     if rc == 0 and "SSHKM_OK" in out:
-        return True, "免密登录正常"
-    return False, classify(out, "key")
+        return True, "免密登录正常", ""
+    return False, classify(out, "key"), raw_tail(out)
 
 
 def do_remove(store, ip, password, log):
     h = store.get(ip)
-    pub = ensure_key()
+    pub = ensure_key(log)
     if password:
         rc, out = ssh_password(h, remove_key_script(pub), password)
         mode = "password"
     else:
         rc, out = ssh_key(h, remove_key_script(pub))
         mode = "key"
+    _log_fixed(out, f"[{ip}]", log)
     if "SSHKM_REMOVED" not in out:
-        raise KmError(classify(out, mode))
+        raise ssh_failure(out, mode)
     store.update(ip, deployed=False, status=ST_NONE, message="已从服务器移除公钥", checked_at=int(time.time()))
     store.sync_config()
     log(f"[{ip}] 已从服务器 authorized_keys 移除本机公钥，并删除本机 ssh 配置条目")
@@ -560,6 +697,7 @@ class App:
         self.events = queue.Queue()
         self.busy = False
         self.running = set()
+        self.hostkey_pending = []    # [(ip, 新指纹, 密码)]：本批结束后统一询问是否清除旧指纹重试
         self._setup_style()
         self._build()
         self.refresh()
@@ -757,17 +895,29 @@ class App:
         if ips:
             self._deploy(ips)
 
-    def _deploy(self, ips):
-        password = self.v_pw.get()
-        self.v_pw.set("")
+    def _log_raw(self, ip, raw):
+        """工作线程调用：把 ssh 原始输出摘要放进日志，便于排查。"""
+        if raw:
+            self.events.put(("log", f"[{ip}] ssh 原始输出：\n    " + raw.replace("\n", "\n    ")))
+
+    def _deploy(self, ips, password=None):
+        if password is None:
+            password = self.v_pw.get()
+            self.v_pw.set("")
 
         def worker():
             for ip in ips:
                 try:
                     do_deploy(self.store, ip, password, lambda s: self.events.put(("log", s)))
+                except HostKeyChanged as e:
+                    self.store.update(ip, status=ST_FAIL, message=str(e), checked_at=int(time.time()))
+                    self.events.put(("log", f"[{ip}] 失败：{e}"))
+                    self._log_raw(ip, e.raw)
+                    self.events.put(("hostkey", (ip, e.fingerprint, password)))
                 except KmError as e:
                     self.store.update(ip, status=ST_FAIL, message=str(e), checked_at=int(time.time()))
                     self.events.put(("log", f"[{ip}] 失败：{e}"))
+                    self._log_raw(ip, e.raw)
                 except OSError as e:
                     self.store.update(ip, status=ST_FAIL, message=f"本机文件操作失败：{e}")
                     self.events.put(("log", f"[{ip}] 本机文件操作失败：{e}"))
@@ -787,12 +937,13 @@ class App:
     def _check(self, ips):
         def one(ip):
             try:
-                ok, msg = do_check(self.store, ip)
+                ok, msg, raw = do_check(self.store, ip)
             except KmError as e:
-                ok, msg = False, str(e)
+                ok, msg, raw = False, str(e), e.raw
             self.store.update(ip, status=ST_OK if ok else (ST_FAIL if self.store.get(ip)["deployed"] else ST_NONE),
                               message=msg, checked_at=int(time.time()))
             self.events.put(("log", f"[{ip}] {'正常' if ok else '不可用'}：{msg}"))
+            self._log_raw(ip, raw)
             self.events.put(("row_done", ip))
 
         def worker():
@@ -818,6 +969,7 @@ class App:
                 except KmError as e:
                     self.store.update(ip, status=ST_FAIL, message=f"移除失败：{e}")
                     self.events.put(("log", f"[{ip}] 移除失败：{e}"))
+                    self._log_raw(ip, e.raw)
                 self.events.put(("row_done", ip))
         self._start(ips, worker, "移除服务器公钥")
 
@@ -892,13 +1044,48 @@ class App:
                 elif kind == "row_done":
                     self.running.discard(data)
                     self.refresh()
+                elif kind == "hostkey":
+                    self.hostkey_pending.append(data)
                 elif kind == "done":
                     self.running.clear()
                     self._set_busy(False)
                     self.refresh()
+                    if self.hostkey_pending:
+                        pending, self.hostkey_pending = self.hostkey_pending, []
+                        self.root.after(50, lambda p=pending: self._ask_hostkey(p))
         except queue.Empty:
             pass
         self.root.after(100, self._poll)
+
+    def _ask_hostkey(self, pending):
+        """主机指纹变化：展示新指纹，用户确认后清除旧指纹并用原密码重试（密码只留在内存）。"""
+        lines = "\n".join(f"  {ip}    新指纹 {fp or '(未知)'}" for ip, fp, _pw in pending)
+        ok = messagebox.askyesno(
+            "服务器主机指纹已变化",
+            f"以下服务器的主机指纹与本机 known_hosts 记录不一致：\n\n{lines}\n\n"
+            "常见原因：服务器重装了系统，或者换了机器。\n"
+            "如果解释不了为什么会变，可能有人在中间截获连接，请选「否」。\n"
+            "（可以在云服务商控制台/VNC 里执行 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 核对指纹）\n\n"
+            "确认是自己的服务器，清除旧指纹并重试吗？",
+            icon="warning", parent=self.root)
+        if not ok:
+            self.log("已取消：保留旧指纹，未重试")
+            return
+        groups = {}
+        for ip, _fp, pw in pending:
+            h = self.store.get(ip)
+            if not h:
+                continue
+            try:
+                rc, out = clear_host_key(h)
+                self.log(f"[{ip}] 已清除旧指纹 {known_hosts_name(h)}" if rc == 0 else f"[{ip}] 清除旧指纹失败：{out.strip()}")
+            except KmError as e:
+                self.log(f"[{ip}] {e}")
+                continue
+            groups.setdefault(pw, []).append(ip)
+        for pw, ips in groups.items():   # 同一批次密码相同，通常只有一组
+            self._deploy(ips, password=pw)
+            break
 
     def on_close(self):
         try:
@@ -1007,7 +1194,27 @@ def selftest():
         check("classify pw", "密码错误" in classify("root@1.1.1.1: Permission denied (publickey,password).", "password"))
         check("classify refused", "拒绝" in classify("ssh: connect to host 1.1.1.1 port 22: Connection refused", "key"))
 
-        # 8. 连接不存在的端口：应快速失败且不挂起
+        # 8. 指纹变化识别为 HostKeyChanged 并提取新指纹
+        hk = ssh_failure("@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\n"
+                         "The fingerprint for the ED25519 key sent by the remote host is\nSHA256:abc+/9=.\n"
+                         "Host key verification failed.\n", "password")
+        check("hostkey exception", isinstance(hk, HostKeyChanged) and hk.fingerprint == "SHA256:abc+/9=")
+
+        # 9. 权限过宽：解析 ssh 报出的文件，且只认 ~/.ssh 下的文件
+        if os.name == "nt":
+            kp = key_path()
+            sample = (f"Bad permissions. Try removing permissions for user: BUILTIN\\Users (S-1-5-32-545) "
+                      f"on file {kp.replace(os.sep, '/')}.\nPermissions for 'C:\\Windows\\win.ini' are too open.\n")
+            check("perm parse", perm_complaints(sample) == [_norm(kp)])
+            run(["icacls", kp, "/grant", "*S-1-5-32-545:(R)"], timeout=15)   # 人为放宽：Users 可读
+            rc, out = run([keygen, "-y", "-f", kp], timeout=30)
+            check("bad acl rejected by ssh", rc != 0 and ("UNPROTECTED" in out or "Bad permissions" in out))
+            check("perm parse real output", perm_complaints(out) == [_norm(kp)])
+            secure_file(kp)
+            rc, out = run([keygen, "-y", "-f", kp], timeout=30)
+            check("secure_file fixes acl", rc == 0 and out.startswith("ssh-ed25519"))
+
+        # 10. 连接不存在的端口：应快速失败且不挂起
         h = {"ip": "127.0.0.1", "port": 1, "user": "root", "alias": "x"}
         rc, out = ssh_password(h, "echo hi\n", "x")
         check("unreachable fails fast", rc not in (0, None) and "拒绝" in classify(out, "password"))
