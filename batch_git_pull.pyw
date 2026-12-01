@@ -2,23 +2,32 @@
 # -*- coding: utf-8 -*-
 """
 BatchGitPull —— 批量对「总项目文件夹」下的多个 git 仓库执行 git pull。
+总项目文件夹可以在本机，也可以在 Linux 服务器上（通过 SSH 免密登录操作）。
 
 用法：
   双击运行（GUI）          batch_git_pull.pyw
-  GUI 并指定目录           pythonw batch_git_pull.pyw <目录>
-  命令行模式（无界面）     python batch_git_pull.pyw --cli <目录> [--only a,b,c] [--merge] [--jobs N]
+  GUI 并指定目录           pythonw batch_git_pull.pyw <目录 | ssh://账号@IP:端口/目录>
+  命令行模式（无界面）     python batch_git_pull.pyw --cli <目录 | ssh://…> [--only a,b,c] [--merge] [--jobs N]
   自测                     python batch_git_pull.pyw --selftest
 
 批量只做 git pull；界面上可对单个仓库「提交并推送 / 推送」（先提交，再拉取合并远端，最后推送）。
 从不执行 stash / reset / checkout / clean / force push，失败如实报告。
+
+服务器模式：首次连接用密码登录一次，把本机专用公钥写入服务器 ~/.ssh/authorized_keys，
+之后全部用密钥登录（与 ssh_key_manage.pyw 共用同一把密钥 ~/.ssh/id_ed25519_sshkm）。
+密码只在内存中使用一次，通过 SSH_ASKPASS 交给 ssh，不落盘、不写日志、不出现在命令行。
+服务器上只需要 sh 和 git。
 """
 
 import argparse
 import json
 import os
+import posixpath
 import queue
 import re
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -26,7 +35,23 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+
+ASKPASS_ENV = "BGP_ASKPASS_PW"
+
+
+def askpass_main(argv):
+    """被 ssh 通过 SSH_ASKPASS 调用：只对「密码」类提示返回环境变量里的密码。"""
+    prompt = " ".join(argv).lower()
+    pw = os.environ.get(ASKPASS_ENV)
+    if pw is None or not ("password" in prompt or "passphrase" in prompt or "密码" in prompt):
+        return 1
+    os.write(1, (pw + "\n").encode("utf-8"))
+    return 0
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--askpass":
+    sys.exit(askpass_main(sys.argv[2:]))
 
 try:
     import tkinter as tk
@@ -114,6 +139,8 @@ ERROR_RULES = [
      "没有可提交的改动"),
     (("Please tell me who you are", "unable to auto-detect email address"),
      "未配置提交者身份（git config user.name / user.email）"),
+    (("git: not found", "git: command not found"),
+     "服务器上未安装 git（或不在 PATH 中）"),
 ]
 
 MSG_MERGE_PENDING = "上次合并未完成，需先解决冲突并提交"
@@ -134,6 +161,8 @@ class Repo:
     name: str
     path: str
     branch: str
+    # 执行后端：None = 本机；远程仓库为 ShellBackend（SSH 会话池）。不参与比较/哈希
+    backend: object = field(default=None, compare=False, repr=False)
 
 
 @dataclass
@@ -210,13 +239,17 @@ class GitOutput:
     err: str
     timed_out: bool
     timeout: float
+    host: str = ""              # 远程执行时为 user@ip，用于详情显示
 
     @property
     def text(self):
         return (self.out + ("\n" if self.out and self.err else "") + self.err).strip()
 
     def render(self):
-        lines = ["$ " + subprocess.list2cmdline(self.cmd)]
+        if self.host:
+            lines = [f"$ [{self.host}] " + shell_join(self.cmd)]
+        else:
+            lines = ["$ " + subprocess.list2cmdline(self.cmd)]
         if self.text:
             lines.append(self.text)
         if self.timed_out:
@@ -335,6 +368,981 @@ def run_git(repo_path, args, timeout, token=None):
     return GitOutput(cmd, rc, redact(_decode(out)), redact(_decode(err)), timed_out, timeout)
 
 
+def shell_join(args):
+    return " ".join(shlex.quote(str(a)) for a in args)
+
+
+def remote_path_arg(path):
+    """服务器路径转成 sh 参数：~ 开头展开为 "$HOME"，其余整体单引号转义。"""
+    if path == "~":
+        return '"$HOME"'
+    if path.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(path[2:])
+    return shlex.quote(path)
+
+
+# ---------------------------------------------------------------------------
+# 执行后端：本机 / 常驻 sh 会话（SSH 服务器）
+# 拉取、检查、提交推送等逻辑只通过后端执行 git 与读写少量文件，本地与远程共用一套流程。
+# ---------------------------------------------------------------------------
+
+class BackendError(Exception):
+    pass
+
+
+class LocalBackend:
+    remote = False
+    host = ""
+    server = None
+
+    def run_git(self, path, args, timeout, token=None):
+        return run_git(path, args, timeout, token)
+
+    def join(self, *parts):
+        return os.path.join(*parts)
+
+    def exists(self, path, token=None):
+        return os.path.exists(path)
+
+    def read_text(self, path, token=None):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def make_temp(self, files, token=None):
+        """files: {文件名: bytes}；返回 (临时目录, {文件名: 路径})。"""
+        tmp = tempfile.mkdtemp(prefix="bgp_commit_")
+        paths = {}
+        for name, data in files.items():
+            p = os.path.join(tmp, name)
+            with open(p, "wb") as f:
+                f.write(data)
+            paths[name] = p
+        return tmp, paths
+
+    def remove_temp(self, d):
+        _rmtree(d)
+
+    def scan(self, root):
+        return _scan_local(root)
+
+    def close(self):
+        pass
+
+
+LOCAL = LocalBackend()
+
+
+def backend_of(repo):
+    return repo.backend or LOCAL
+
+
+class SessionDead(Exception):
+    """会话在命令发出前就已不可用（命令未执行，可安全换一个会话重试）。"""
+
+
+class ShellSession:
+    """一个常驻 sh 进程（经 ssh 登录到服务器，自测时为本机 sh），顺序执行命令。
+
+    每条命令写成 `{ 命令\\n} </dev/null` 发到 sh 的 stdin，随后在 stdout / stderr 各打印一行
+    带随机标记的结束符（stdout 的结束符带退出码），两个读线程据此切分每条命令的输出。
+    Windows 自带 OpenSSH 不支持连接复用（ControlMaster），每条 git 命令都新建 ssh 连接太慢，
+    因此用常驻会话。超时或取消时整个会话作废（杀掉 ssh），下次自动新建。"""
+
+    def __init__(self, argv, env=None):
+        self.mark = ("BGP" + os.urandom(8).hex()).encode("ascii")
+        self._out_re = re.compile(rb"\n" + self.mark + rb" (\d+)\n")
+        self._err_mark = b"\n" + self.mark + b"\n"
+        self.dead = False
+        self.cond = threading.Condition()
+        self.bufs = [bytearray(), bytearray()]
+        self.eof = [False, False]
+        try:
+            self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, env=env,
+                                         creationflags=CREATE_NO_WINDOW)
+        except OSError as e:
+            raise BackendError(f"无法启动 {os.path.basename(argv[0])}：{e}")
+        for i, stream in enumerate((self.proc.stdout, self.proc.stderr)):
+            threading.Thread(target=self._reader, args=(i, stream), daemon=True).start()
+
+    def _reader(self, i, stream):
+        while True:
+            try:
+                chunk = stream.read1(65536)
+            except (OSError, ValueError):
+                chunk = b""
+            with self.cond:
+                if not chunk:
+                    self.eof[i] = True
+                    self.cond.notify_all()
+                    return
+                self.bufs[i] += chunk
+                self.cond.notify_all()
+
+    def alive(self):
+        return not self.dead and self.proc.poll() is None
+
+    def close(self):
+        """正常关闭：关 stdin 让 sh 退出；2 秒内没退出再强杀（后台进行，不阻塞调用方）。"""
+        self.dead = True
+
+        def _close():
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(2)
+            except Exception:
+                kill_tree(self.proc)
+        threading.Thread(target=_close, daemon=True).start()
+
+    def run(self, script, timeout, token=None):
+        """执行一段 sh 脚本（不得读 stdin、不得 exit），返回 (rc, out, err, timed_out)。
+        会话已不可用时抛 SessionDead（命令未发出）；执行中断时 rc = -1。"""
+        if not self.alive():
+            raise SessionDead()
+        m = self.mark.decode("ascii")
+        payload = ("{ " + script + "\n} </dev/null\n"
+                   f"printf '\\n{m} %d\\n' \"$?\"\nprintf '\\n{m}\\n' >&2\n").encode("utf-8")
+        with self.cond:   # 丢弃上一条命令之后的残留（如登录时 .bashrc 的输出）
+            self.bufs[0].clear()
+            self.bufs[1].clear()
+        try:
+            self.proc.stdin.write(payload)
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            self.dead = True
+            raise SessionDead()
+        if token is not None:
+            token.register(self.proc)
+        deadline = time.monotonic() + timeout
+        timed_out = False
+        try:
+            with self.cond:
+                while True:
+                    mo = self._out_re.search(self.bufs[0])
+                    ei = self.bufs[1].find(self._err_mark)
+                    if mo and ei >= 0:
+                        # 先取出结果：匹配对象引用的是可变缓冲区本身，删除后 group() 会读到错位数据
+                        rc = int(mo.group(1))
+                        out = bytes(self.bufs[0][:mo.start()])
+                        err = bytes(self.bufs[1][:ei])
+                        del self.bufs[0][:mo.end()]
+                        del self.bufs[1][:ei + len(self._err_mark)]
+                        return rc, out, err, False
+                    if self.eof[0] or self.eof[1]:
+                        # 进程已退出：再等片刻把另一路的剩余输出（如 ssh 的报错）读完
+                        end = time.monotonic() + 1.0
+                        while not all(self.eof) and time.monotonic() < end:
+                            self.cond.wait(0.1)
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    self.cond.wait(min(remaining, 1.0))
+                out, err = bytes(self.bufs[0]), bytes(self.bufs[1])
+        finally:
+            if token is not None:
+                token.unregister(self.proc)
+        # 超时、被取消或连接中断：会话里可能还有命令在跑，整个会话作废
+        self.dead = True
+        kill_tree(self.proc)
+        return -1, out, err, timed_out
+
+
+class ShellBackend:
+    """在常驻 sh 会话里执行命令的后端（SSH 服务器）。会话池最多 max_sessions 个连接
+    （sshd 的 MaxStartups 默认只允许少量并发未认证连接），工作线程按需借用、用完归还。"""
+
+    remote = True
+    PREAMBLE = ("export LC_ALL=C LANG=C LANGUAGE=C GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never "
+                "GIT_PAGER=cat PAGER=cat GIT_EDITOR=true")
+
+    def __init__(self, argv, host, max_sessions=4, env=None, server=None, explain=None):
+        self.argv = list(argv)
+        self.host = host
+        self.env = env
+        self.server = server
+        self._explain = explain or (lambda err, timed_out: _decode(err).strip() or "会话启动失败")
+        self._idle = []
+        self._lock = threading.Lock()
+        self._sem = threading.BoundedSemaphore(max_sessions)
+        self._closed = False
+
+    def _new_session(self):
+        s = ShellSession(self.argv, self.env)
+        try:
+            rc, out, err, to = s.run(self.PREAMBLE, CONNECT_TIMEOUT)
+        except SessionDead:
+            rc, out, err, to = -1, b"", b"", False
+        if rc != 0:
+            s.close()
+            raise BackendError(self._explain(err, to))
+        return s
+
+    def _acquire(self):
+        if self._closed:
+            raise BackendError("SSH 连接已关闭")
+        self._sem.acquire()
+        try:
+            with self._lock:
+                while self._idle:
+                    s = self._idle.pop()
+                    if s.alive():
+                        return s
+                    s.close()
+            return self._new_session()
+        except BaseException:
+            self._sem.release()
+            raise
+
+    def _release(self, s):
+        with self._lock:
+            keep = s.alive() and not self._closed
+            if keep:
+                self._idle.append(s)
+        if not keep:
+            s.close()
+        self._sem.release()
+
+    def sh(self, script, timeout, token=None):
+        """返回 (rc, out_bytes, err_bytes, timed_out)；连不上服务器时抛 BackendError。"""
+        for attempt in range(2):
+            s = self._acquire()
+            try:
+                rc, out, err, to = s.run(script, timeout, token)
+            except SessionDead:
+                if attempt:
+                    raise BackendError("SSH 连接中断")
+                continue   # 闲置会话已断开（命令未发出）：换新会话重试一次
+            finally:
+                self._release(s)
+            if rc == -1 and not to and not (token is not None and token.cancelled):
+                err += "\nSSH 连接中断".encode("utf-8")
+            return rc, out, err, to
+        raise BackendError("SSH 连接中断")
+
+    def run_git(self, path, args, timeout, token=None):
+        cmd = ["git", "-C", path, "-c", "core.quotepath=false", *args]
+        if token is not None and token.cancelled:
+            return GitOutput(cmd, -1, "", "", False, timeout, self.host)
+        try:
+            rc, out, err, to = self.sh(shell_join(cmd), timeout, token)
+        except BackendError as e:
+            return GitOutput(cmd, 255, "", str(e), False, timeout, self.host)
+        return GitOutput(cmd, rc, redact(_decode(out)), redact(_decode(err)), to, timeout, self.host)
+
+    def join(self, *parts):
+        return posixpath.join(*parts)
+
+    def exists(self, path, token=None):
+        try:
+            rc, _o, _e, _t = self.sh("test -e " + shlex.quote(path), CHECK_TIMEOUT, token)
+        except BackendError:
+            return False
+        return rc == 0
+
+    def read_text(self, path, token=None):
+        try:
+            rc, out, _e, _t = self.sh("cat -- " + shlex.quote(path), CHECK_TIMEOUT, token)
+        except BackendError:
+            return None
+        return _decode(out) if rc == 0 else None
+
+    def make_temp(self, files, token=None):
+        """在服务器上建临时目录并写入文件（逐字节八进制转义后由 printf 写出，内容可含 NUL）。"""
+        rc, out, err, _t = self.sh('mktemp -d "${TMPDIR:-/tmp}/bgp_commit.XXXXXX"', CHECK_TIMEOUT, token)
+        d = _decode(out).strip()
+        if rc != 0 or "bgp_commit." not in posixpath.basename(d):
+            raise BackendError("无法在服务器上创建临时目录：" + (_decode(err).strip() or f"退出码 {rc}"))
+        paths, lines = {}, []
+        for name, data in files.items():
+            p = posixpath.join(d, name)
+            paths[name] = p
+            lines.append(": > " + shlex.quote(p))
+            for i in range(0, len(data), 2048):
+                chunk = "".join("\\%03o" % b for b in data[i:i + 2048])
+                lines.append(f"printf '{chunk}' >> {shlex.quote(p)}")
+        rc, out, err, _t = self.sh(" &&\n".join(lines), PULL_TIMEOUT, token)
+        if rc != 0:
+            self.remove_temp(d)
+            raise BackendError("写入服务器临时文件失败：" + (_decode(err).strip() or f"退出码 {rc}"))
+        return d, paths
+
+    def remove_temp(self, d):
+        if "bgp_commit." in posixpath.basename(d or ""):   # 只删自己建的临时目录
+            try:
+                self.sh("rm -rf -- " + shlex.quote(d), CHECK_TIMEOUT)
+            except BackendError:
+                pass
+
+    def scan(self, root):
+        script = ("( cd " + remote_path_arg(root) + " 2>/dev/null || exit 3\n"
+                  "command -v git >/dev/null 2>&1 || exit 4\n" + _REMOTE_SCAN + "exit 0 )")
+        try:
+            rc, out, err, to = self.sh(script, PULL_TIMEOUT)
+        except BackendError as e:
+            raise ScanError(str(e))
+        if to:
+            raise ScanError("扫描服务器目录超时")
+        if rc == 3:
+            raise ScanError(f"服务器上目录不存在或无权进入：{root}")
+        if rc == 4:
+            raise ScanError("服务器上没有安装 git（或 git 不在非交互 shell 的 PATH 中）")
+        if rc != 0:
+            raise ScanError("扫描服务器目录失败：" + (classify_error(_decode(err)) or f"退出码 {rc}"))
+        return _parse_remote_scan(out, self)
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            idle, self._idle = self._idle, []
+        for s in idle:
+            s.close()
+
+
+# 列出子目录并读取每个仓库的分支，一次往返完成。输出用 NUL 分隔：
+#   pwd \0 [R \0 rc \0 分支 \0] { G \0 rc \0 分支 \0 目录名 \0 | I \0 目录名 \0 }*
+_REMOTE_SCAN = r"""pwd
+printf '\000'
+if [ -e .git ]; then
+  b=$(git symbolic-ref --short -q HEAD 2>/dev/null </dev/null); r=$?
+  printf 'R\000%s\000%s\000' "$r" "$b"
+fi
+for d in * .[!.]* ..?*; do
+  [ "$d" = .git ] && continue
+  [ -d "$d" ] || continue
+  if [ -e "$d/.git" ]; then
+    b=$(git -C "$d" symbolic-ref --short -q HEAD 2>/dev/null </dev/null); r=$?
+    printf 'G\000%s\000%s\000%s\000' "$r" "$b" "$d"
+  else
+    printf 'I\000%s\000' "$d"
+  fi
+done
+"""
+
+
+def _branch_from(rc, name):
+    if rc == b"0" and name:
+        return _decode(name)
+    if rc == b"1":
+        return DETACHED_LABEL
+    return BRANCH_UNKNOWN
+
+
+def _parse_remote_scan(data, backend):
+    toks = data.split(b"\0")
+    root = _decode(toks[0]).strip() if toks else ""
+    if not root:
+        raise ScanError("扫描服务器目录失败：无输出")
+    found, ignored, root_branch = [], 0, None
+    i = 1
+    while i < len(toks):
+        t = toks[i]
+        if t == b"R" and i + 2 < len(toks):
+            root_branch = _branch_from(toks[i + 1], toks[i + 2])
+            i += 3
+        elif t == b"G" and i + 3 < len(toks):
+            found.append((_decode(toks[i + 3]), _branch_from(toks[i + 1], toks[i + 2])))
+            i += 4
+        elif t == b"I" and i + 1 < len(toks):
+            ignored += 1
+            i += 2
+        else:
+            i += 1
+    found.sort(key=lambda x: x[0].lower())
+    repos = [Repo(n, posixpath.join(root, n), b, backend) for n, b in found]
+    if root_branch is not None:
+        base = posixpath.basename(root.rstrip("/")) or root
+        repos.insert(0, Repo(f"{base} (根目录)", root, root_branch, backend))
+    return ScanResult(repos, ignored, root_branch is not None)
+
+
+# ---------------------------------------------------------------------------
+# 服务器位置：ssh://账号@IP:端口/目录（~ 开头表示相对家目录，如 ssh://root@1.2.3.4:22/~/projects）
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Server:
+    ip: str
+    port: int
+    user: str
+
+    @property
+    def host(self):
+        return f"{self.user}@{self.ip}"
+
+
+_RE_SSH_LOC = re.compile(r"^ssh://([^@/\s]+)@(\[[^\]/\s]+\]|[^/:\s]+)(?::(\d+))?(/.*)?$", re.I)
+
+
+def is_remote_location(text):
+    return (text or "").strip().lower().startswith("ssh://")
+
+
+def parse_location(text):
+    """ssh://… 返回 (Server, 服务器路径)；格式不对抛 SshError；本地路径返回 None。"""
+    text = (text or "").strip()
+    if not is_remote_location(text):
+        return None
+    m = _RE_SSH_LOC.match(text)
+    if not m:
+        raise SshError("服务器地址格式应为 ssh://账号@IP:端口/目录")
+    user, ip, port, path = m.group(1), m.group(2).strip("[]"), m.group(3) or "22", m.group(4) or "/~"
+    ip, port, user, _ = validate(ip, port, user, None)
+    if path == "/~" or path.startswith("/~/"):
+        path = path[1:]
+    return Server(ip, port, user), normalize_remote_path(path)
+
+
+def normalize_remote_path(path):
+    path = (path or "").strip() or "~"
+    if any(c in path for c in "\0\r\n"):
+        raise SshError("服务器目录含非法字符")
+    if not (path.startswith("/") or path == "~" or path.startswith("~/")):
+        raise SshError("服务器目录必须是绝对路径（/ 开头）或以 ~ 开头")
+    while len(path) > 1 and path.endswith("/"):
+        path = path[:-1]
+    return path
+
+
+def format_location(server, path):
+    ip = f"[{server.ip}]" if ":" in server.ip else server.ip
+    return f"ssh://{server.user}@{ip}:{server.port}" + (path if path.startswith("/") else "/" + path)
+
+
+def location_name(loc):
+    """窗口标题用的目录名。"""
+    parsed = None
+    try:
+        parsed = parse_location(loc)
+    except SshError:
+        pass
+    if parsed:
+        server, path = parsed
+        name = posixpath.basename(path.rstrip("/")) or path
+        return f"{name}@{server.ip}"
+    return os.path.basename(loc.rstrip("\\/")) or loc
+
+
+# ---------------------------------------------------------------------------
+# SSH 免密登录（合并自 ssh_key_manage.pyw，两者共用同一把密钥、服务器记录与 ~/.ssh/config 管理区）
+# 首次连接用密码登录一次，把本机专用公钥写入服务器 ~/.ssh/authorized_keys，之后只用密钥登录。
+# ---------------------------------------------------------------------------
+
+KM_APP_NAME = "SshKeyManage"
+KEY_NAME = "id_ed25519_sshkm"
+MARK_BEGIN = "# >>> SshKeyManage BEGIN (managed by ssh_key_manage.pyw, do not edit) >>>"
+MARK_END = "# <<< SshKeyManage END <<<"
+SSH_TIMEOUT = 40
+CONNECT_TIMEOUT = 30           # 建立常驻会话（含 ssh 握手）的超时
+MAX_SSH_SESSIONS = 4           # 每台服务器同时保持的 ssh 连接数上限
+KM_ST_OK = "免密正常"
+CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+
+RE_HOST = re.compile(r"^[A-Za-z0-9.:\-]{1,253}$")
+RE_USER = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,31}\$?$")
+RE_ALIAS = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+RE_PUBKEY = re.compile(r"^(ssh-ed25519) ([A-Za-z0-9+/=]+)( [A-Za-z0-9_.@:\-]*)?$")
+
+
+class SshError(Exception):
+    def __init__(self, msg, raw=""):
+        super().__init__(msg)
+        self.raw = raw            # ssh 原始输出（不含密码），用于排查
+
+
+class HostKeyChanged(SshError):
+    def __init__(self, msg, raw="", fingerprint=""):
+        super().__init__(msg, raw)
+        self.fingerprint = fingerprint
+
+
+class NeedPassword(SshError):
+    """密钥登录被拒，需要用密码登录一次写入公钥。"""
+
+
+def ssh_dir():
+    return os.path.join(os.path.expanduser("~"), ".ssh")
+
+
+def key_path():
+    return os.path.join(ssh_dir(), KEY_NAME)
+
+
+def ssh_config_path():
+    return os.path.join(ssh_dir(), "config")
+
+
+def km_store_path():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, KM_APP_NAME, "hosts.json")
+
+
+def find_tool(name):
+    """优先用 Windows 自带 OpenSSH（与大多数工具读同一份 ~/.ssh/config），找不到再走 PATH。"""
+    if os.name == "nt":
+        sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+        p = os.path.join(sysroot, "System32", "OpenSSH", name + ".exe")
+        if os.path.isfile(p):
+            return p
+    p = shutil.which(name)
+    if p:
+        return p
+    raise SshError(f"找不到 {name}，请在「设置 → 系统 → 可选功能」安装 OpenSSH 客户端")
+
+
+def console_python():
+    """askpass 需要能写 stdout 的解释器，pythonw 换成同目录的 python.exe。"""
+    exe = sys.executable
+    d, b = os.path.split(exe)
+    if b.lower() == "pythonw.exe":
+        cand = os.path.join(d, "python.exe")
+        if os.path.isfile(cand):
+            return cand
+    return exe
+
+
+def run_cmd(args, input_bytes=None, timeout=SSH_TIMEOUT, env=None):
+    """返回 (退出码, 合并输出)；超时退出码为 None。"""
+    try:
+        p = subprocess.run(args, input=input_bytes,
+                           stdin=None if input_bytes is not None else subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=timeout, env=env, creationflags=CREATE_NO_WINDOW)
+        return p.returncode, _decode(p.stdout).replace("\r\n", "\n")
+    except subprocess.TimeoutExpired as e:
+        return None, _decode(e.output).replace("\r\n", "\n") + f"\n(超过 {timeout} 秒未完成)"
+    except OSError as e:
+        return -1, f"无法启动 {args[0]}：{e}"
+
+
+# ---- 本机文件权限：Windows OpenSSH 要求私钥 / ~/.ssh/config 不能被其他用户访问 ----
+
+FIXED_MARK = "SSHKM_FIXED_ACL "
+_sid_cache = []
+
+
+def current_user_sid():
+    if not _sid_cache:
+        rc, out = run_cmd(["whoami", "/user", "/fo", "csv", "/nh"], timeout=15)
+        m = re.search(r"S-1-5-[0-9\-]+", out or "")
+        if not m:
+            raise SshError("无法获取当前 Windows 用户 SID", out)
+        _sid_cache.append(m.group(0))
+    return _sid_cache[0]
+
+
+def secure_file(path):
+    """文件 ACL 改为「仅当前用户 + SYSTEM 完全控制、禁用继承」，属主尽量设为当前用户。"""
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+        return
+    import ctypes
+    from ctypes import wintypes
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    adv.GetSecurityDescriptorDacl.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+                                              ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL)]
+    adv.GetSecurityDescriptorOwner.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+                                               ctypes.POINTER(wintypes.BOOL)]
+    adv.SetNamedSecurityInfoW.argtypes = [wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p,
+                                          ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    adv.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    sid = current_user_sid()
+    sd = ctypes.c_void_p()
+    if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)", 1, ctypes.byref(sd), None):
+        raise SshError(f"构造权限描述失败（错误码 {ctypes.get_last_error()}）")
+    try:
+        present, defaulted = wintypes.BOOL(), wintypes.BOOL()
+        dacl, owner = ctypes.c_void_p(), ctypes.c_void_p()
+        adv.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted))
+        adv.GetSecurityDescriptorOwner(sd, ctypes.byref(owner), ctypes.byref(defaulted))
+        OWNER, DACL, PROTECTED = 0x1, 0x4, 0x80000000
+        rc = adv.SetNamedSecurityInfoW(path, 1, OWNER | DACL | PROTECTED, owner, None, dacl, None)
+        if rc != 0:   # 没有改属主的权限时，只改 DACL
+            rc = adv.SetNamedSecurityInfoW(path, 1, DACL | PROTECTED, None, None, dacl, None)
+        if rc != 0:
+            raise SshError(f"修改文件权限失败（错误码 {rc}）：{path}")
+    finally:
+        k32.LocalFree(sd)
+
+
+PERM_PATTERNS = (re.compile(r"Permissions for '([^']+)' are too open"),
+                 re.compile(r"Bad permissions\..*? on file (.+?)\.?\s*$", re.M),
+                 re.compile(r"Bad owner or permissions on (.+?)\s*$", re.M))
+
+
+def _norm_local(p):
+    return os.path.normcase(os.path.abspath(p.strip().strip("'\"").replace("\\\\", "\\").replace("/", "\\")
+                                            if os.name == "nt" else p.strip()))
+
+
+def perm_complaints(out):
+    """ssh 输出中被指出权限过宽、且位于 ~/.ssh 下的文件。"""
+    base = _norm_local(ssh_dir()) + os.sep
+    found = []
+    for pat in PERM_PATTERNS:
+        for m in pat.finditer(out or ""):
+            p = _norm_local(m.group(1))
+            if p.startswith(base) and os.path.isfile(p) and p not in found:
+                found.append(p)
+    return found
+
+
+def run_ssh(args, input_bytes=None, env=None):
+    """运行 ssh；若因 ~/.ssh 下文件权限过宽被拒，自动收紧权限后重试一次。"""
+    rc, out = run_cmd(args, input_bytes=input_bytes, env=env)
+    fixed = []
+    for p in perm_complaints(out):
+        try:
+            secure_file(p)
+            fixed.append(p)
+        except SshError:
+            pass
+    if fixed:
+        rc, out = run_cmd(args, input_bytes=input_bytes, env=env)
+        out = "".join(f"{FIXED_MARK}{p}\n" for p in fixed) + out
+    return rc, out
+
+
+def raw_tail(out, n=8):
+    lines = [l.rstrip() for l in (out or "").splitlines()]
+    lines = [l for l in lines if l.strip() and not l.startswith(("@", FIXED_MARK, "Warning: Permanently added"))
+             and not l.startswith("SSHKM_")]
+    return "\n".join(lines[-n:])
+
+
+def key_comment():
+    raw = f"{os.environ.get('USERNAME', 'user')}@{socket.gethostname()}-sshkm"
+    return re.sub(r"[^A-Za-z0-9_.@\-]", "_", raw)
+
+
+def ensure_key():
+    """确保专用密钥存在，返回公钥行。"""
+    priv = key_path()
+    pub = priv + ".pub"
+    keygen = find_tool("ssh-keygen")
+    if not os.path.exists(priv):
+        os.makedirs(ssh_dir(), exist_ok=True)
+        rc, out = run_cmd([keygen, "-q", "-t", "ed25519", "-N", "", "-C", key_comment(), "-f", priv], timeout=30)
+        if rc != 0 or not os.path.exists(priv):
+            raise SshError(f"生成密钥失败：{out.strip()}")
+    if not os.path.exists(pub):
+        rc, out = run_cmd([keygen, "-y", "-P", "", "-f", priv], timeout=30)
+        if rc != 0:
+            raise SshError(f"无法从私钥导出公钥（私钥可能设置了口令）：{out.strip()}")
+        with open(pub, "w", encoding="ascii", newline="\n") as f:
+            f.write(out.strip() + "\n")
+    try:
+        secure_file(priv)   # 私钥必须只有当前用户可读，否则 Windows OpenSSH 拒用
+    except (SshError, OSError):
+        pass
+    with open(pub, encoding="ascii", errors="replace") as f:
+        line = f.read().strip()
+    if not RE_PUBKEY.match(line):
+        raise SshError(f"公钥格式异常：{pub}")
+    return line
+
+
+def pubkey_body(line):
+    return line.split()[1]
+
+
+def add_key_script(pub):
+    return f"""set -e
+umask 077
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+f="$HOME/.ssh/authorized_keys"
+touch "$f"
+chmod 600 "$f"
+if [ -n "$(find "$HOME" -maxdepth 0 -perm /022 2>/dev/null)" ]; then echo SSHKM_WARN_HOME; fi
+if grep -qF '{pubkey_body(pub)}' "$f"; then echo SSHKM_EXISTS; exit 0; fi
+if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then echo >> "$f"; fi
+printf '%s\\n' '{pub}' >> "$f"
+echo SSHKM_ADDED
+"""
+
+
+SSH_ERROR_RULES = [
+    (("REMOTE HOST IDENTIFICATION HAS CHANGED", "Host key verification failed"),
+     "服务器主机指纹与本机记录不一致（服务器重装过，或存在中间人）"),
+    (("Connection refused",), "连接被拒绝：端口不对，或服务器 sshd 没有运行"),
+    (("timed out", "Operation timed out", "超过"), "连接超时：IP/端口不通，或被安全组/防火墙拦截"),
+    (("Could not resolve hostname",), "无法解析主机名"),
+    (("No route to host", "Network is unreachable"), "网络不可达"),
+    (("kex_exchange_identification", "Connection reset", "Connection closed by"),
+     "连接被服务器断开（端口可能不是 ssh，或 IP 被 fail2ban 等封禁）"),
+    (("UNPROTECTED PRIVATE KEY FILE", "bad permissions", "Bad owner or permissions"),
+     "本机 ~/.ssh 下的文件权限过宽，ssh 拒绝使用"),
+]
+RE_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/=]+")
+
+
+def ssh_classify(out, mode):
+    for keys, msg in SSH_ERROR_RULES:
+        if any(k.lower() in out.lower() for k in keys):
+            return msg
+    if "Permission denied" in out:
+        if mode == "password":
+            if "Permission denied (publickey)" in out:
+                return "服务器禁用了密码登录，无法用密码写入公钥（需先在服务器上开启 PasswordAuthentication）"
+            return "密码错误，或该账号不允许密码登录（Ubuntu 默认禁止 root 用密码登录）"
+        return "密钥登录被拒绝：公钥未写入该账号，或服务器禁止该账号密钥登录"
+    tail = [l for l in out.strip().splitlines() if l.strip() and not l.startswith("Warning: Permanently added")]
+    return tail[-1].strip() if tail else "未知错误（无输出）"
+
+
+def ssh_failure(out, mode):
+    msg = ssh_classify(out, mode)
+    raw = raw_tail(out)
+    if "REMOTE HOST IDENTIFICATION HAS CHANGED" in out:
+        m = RE_FINGERPRINT.search(out)
+        return HostKeyChanged(msg, raw, m.group(0) if m else "")
+    return SshError(msg, raw)
+
+
+def ssh_common(server):
+    return ["-T", "-p", str(server.port),
+            "-o", "ConnectTimeout=10",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+
+
+def ssh_key_args():
+    return ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-i", key_path()]
+
+
+def ssh_password(server, script, password):
+    """用密码登录执行脚本。密码经 SSH_ASKPASS 的环境变量传入，不进命令行、不落盘。"""
+    ssh = find_tool("ssh")
+    tmp = tempfile.mkdtemp(prefix="bgp_askpass_")
+    cmd = os.path.join(tmp, "askpass.cmd")
+    try:
+        line = f'@"{console_python()}" "{os.path.abspath(__file__)}" --askpass %*\r\n'
+        with open(cmd, "w", encoding="mbcs" if os.name == "nt" else "utf-8", newline="") as f:
+            f.write(line)
+        env = dict(os.environ)
+        env.update({"SSH_ASKPASS": cmd, "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0",
+                    ASKPASS_ENV: password})
+        args = [ssh, *ssh_common(server),
+                "-o", "PubkeyAuthentication=no",
+                "-o", "PreferredAuthentications=password,keyboard-interactive",
+                "-o", "NumberOfPasswordPrompts=1",
+                server.host, "sh -s"]
+        return run_ssh(args, input_bytes=script.encode("utf-8"), env=env)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def ssh_probe(server):
+    """只用专用密钥登录（BatchMode，绝不弹密码）。"""
+    return run_ssh([find_tool("ssh"), *ssh_common(server), *ssh_key_args(),
+                    server.host, "echo BGP_OK"])
+
+
+def known_hosts_name(server):
+    return server.ip if int(server.port) == 22 else f"[{server.ip}]:{server.port}"
+
+
+def clear_host_key(server):
+    return run_cmd([find_tool("ssh-keygen"), "-R", known_hosts_name(server)], timeout=15)
+
+
+def ssh_session_argv(server):
+    """常驻会话的 ssh 命令行（只用密钥，不含密码）。"""
+    return [find_tool("ssh"), *ssh_common(server), *ssh_key_args(),
+            "-o", "LogLevel=ERROR", server.host, "sh"]
+
+
+def _explain_ssh(err, timed_out):
+    text = _decode(err).replace("\r\n", "\n")
+    if timed_out and not text.strip():
+        return "SSH 连接失败：连接超时"
+    return "SSH 连接失败：" + ssh_classify(text, "key")
+
+
+def open_ssh_backend(server):
+    return ShellBackend(ssh_session_argv(server), server.host, MAX_SSH_SESSIONS,
+                        server=server, explain=_explain_ssh)
+
+
+def open_ssh_terminal(server, path=None):
+    """新控制台窗口里打开已登录的 ssh 终端；给了 path 时先进入该目录并显示 git status。"""
+    args = [find_tool("ssh"), "-t", "-p", str(server.port), "-i", key_path(),
+            "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new", server.host]
+    if path:
+        args.append(f"cd {remote_path_arg(path)} && git status; exec \"${{SHELL:-/bin/sh}}\" -l")
+    subprocess.Popen(args, creationflags=CREATE_NEW_CONSOLE, close_fds=True)
+
+
+# ---- ~/.ssh/config 自动管理区与服务器记录（格式与 ssh_key_manage.pyw 一致，两边可互相识别） ----
+
+def render_block(hosts):
+    lines = [MARK_BEGIN]
+    for h in sorted(hosts, key=lambda x: x["alias"]):
+        names = [h["alias"]] if h["alias"] == h["ip"] else [h["alias"], h["ip"]]
+        lines += [f"Host {' '.join(names)}",
+                  f"    HostName {h['ip']}",
+                  f"    Port {h['port']}",
+                  f"    User {h['user']}",
+                  f"    IdentityFile ~/.ssh/{KEY_NAME}",
+                  "    IdentitiesOnly yes",
+                  "    ServerAliveInterval 30",
+                  "    ServerAliveCountMax 3",
+                  ""]
+    lines.append(MARK_END)
+    return "\n".join(lines) + "\n"
+
+
+def strip_block(text):
+    out, inside = [], False
+    for line in text.splitlines(keepends=True):
+        s = line.strip()
+        if s == MARK_BEGIN:
+            inside = True
+            continue
+        if inside:
+            if s == MARK_END:
+                inside = False
+            continue
+        out.append(line)
+    return "".join(out).lstrip("\r\n")
+
+
+def merge_config(old_text, hosts):
+    rest = strip_block(old_text)
+    if not hosts:
+        return rest
+    return render_block(hosts) + ("\n" + rest if rest else "")
+
+
+def write_ssh_config(hosts):
+    path = ssh_config_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    old = ""
+    if os.path.exists(path):
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            old = f.read()
+    new = merge_config(old, hosts)
+    if new == old:
+        return
+    if old and not os.path.exists(path + ".sshkm.bak"):
+        shutil.copyfile(path, path + ".sshkm.bak")   # 首次改动前留一份原始备份
+    tmp = path + ".sshkm.tmp"
+    with open(tmp, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        f.write(new)
+    os.replace(tmp, path)
+
+
+def validate(ip, port, user, alias):
+    ip, user, alias = ip.strip(), user.strip(), (alias or "").strip() or ip.strip()
+    if not RE_HOST.match(ip):
+        raise SshError("IP/主机名格式不正确")
+    try:
+        port = int(str(port).strip())
+    except ValueError:
+        raise SshError("端口必须是数字")
+    if not 1 <= port <= 65535:
+        raise SshError("端口范围 1-65535")
+    if not RE_USER.match(user):
+        raise SshError("账号格式不正确")
+    if not RE_ALIAS.match(alias):
+        raise SshError("别名只能包含字母、数字、点、下划线、横线")
+    return ip, port, user, alias
+
+
+_km_lock = threading.Lock()
+
+
+def km_record_ok(server, path=None):
+    """在 SshKeyManage 的服务器记录（%APPDATA%\\SshKeyManage\\hosts.json，不含密码）里记下
+    「免密已生效」，并同步 ~/.ssh/config 管理区（之后在终端里可直接 ssh 别名）。"""
+    path = path or km_store_path()
+    with _km_lock:
+        data = {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            pass
+        if not isinstance(data, dict):
+            data = {}
+        hosts = data.get("hosts") if isinstance(data.get("hosts"), dict) else {}
+        data["hosts"] = hosts
+        h = hosts.get(server.ip) if isinstance(hosts.get(server.ip), dict) else {}
+        alias = h.get("alias") or server.ip
+        taken = any(ip != server.ip and isinstance(o, dict) and alias in (o.get("alias"), ip)
+                    for ip, o in hosts.items())
+        if taken or not RE_ALIAS.match(str(alias)):
+            alias = server.ip
+        h.update(ip=server.ip, port=server.port, user=server.user, alias=alias, deployed=True,
+                 status=KM_ST_OK, message="免密登录已生效（BatchGitPull）", checked_at=int(time.time()))
+        hosts[server.ip] = h
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        deployed = []
+        for ip, o in hosts.items():
+            if not (isinstance(o, dict) and o.get("deployed")):
+                continue
+            try:
+                v = validate(ip, o.get("port", 22), o.get("user", ""), o.get("alias", ""))
+            except SshError:
+                continue
+            deployed.append({"ip": v[0], "port": v[1], "user": v[2], "alias": v[3]})
+        write_ssh_config(deployed)
+
+
+def ssh_login(server, password=None):
+    """确保专用密钥能登录 server，必要时用密码写入公钥；返回是否用了密码。
+    失败抛 NeedPassword（需要密码）/ HostKeyChanged（指纹变化）/ SshError。"""
+    pub = ensure_key()
+    rc, out = ssh_probe(server)
+    if rc == 0 and "BGP_OK" in out:
+        _record_host(server)
+        return False
+    err = ssh_failure(out, "key")
+    if isinstance(err, HostKeyChanged):
+        raise err
+    if "Permission denied" not in out:
+        raise err   # 连不上服务器：输密码也没用
+    if not password:
+        raise NeedPassword("该服务器尚未配置免密登录，请输入密码完成首次登录", err.raw)
+    rc, out = ssh_password(server, add_key_script(pub), password)
+    if "SSHKM_ADDED" not in out and "SSHKM_EXISTS" not in out:
+        raise ssh_failure(out, "password")
+    warn = "SSHKM_WARN_HOME" in out
+    rc, out = ssh_probe(server)
+    if not (rc == 0 and "BGP_OK" in out):
+        e2 = ssh_failure(out, "key")
+        msg = f"公钥已写入但密钥登录验证失败：{e2}"
+        if warn:
+            msg += "（服务器家目录对组/其他用户可写，sshd 的 StrictModes 会拒绝密钥登录，可在服务器执行 chmod 755 ~）"
+        raise SshError(msg, e2.raw)
+    _record_host(server)
+    return True
+
+
+def _record_host(server):
+    try:
+        km_record_ok(server)
+    except Exception:
+        pass   # 记录失败不影响本次使用
+
+
 # ---------------------------------------------------------------------------
 # 扫描
 # ---------------------------------------------------------------------------
@@ -353,7 +1361,11 @@ def read_branch(path):
     return BRANCH_UNKNOWN
 
 
-def scan_dir(root):
+def scan_dir(root, backend=None):
+    return (backend or LOCAL).scan(root)
+
+
+def _scan_local(root):
     root = os.path.abspath(root)
     if not os.path.isdir(root):
         raise ScanError(f"目录不存在：{root}")
@@ -400,6 +1412,9 @@ def scan_repos(root):
 
 def classify_error(output):
     text = output or ""
+    for ln in text.splitlines():   # 远程模式：SSH 连接本身失败/中断优先于 git 的报错
+        if ln.strip().startswith(("SSH 连接失败", "SSH 连接中断", "SSH 连接已关闭")):
+            return ln.strip()
     low = text.lower()
     for keywords, message in ERROR_RULES:
         for kw in keywords:
@@ -414,11 +1429,12 @@ def classify_error(output):
 
 def pull_repo(repo, ff_only=True, token=None):
     token = token or CancelToken()
+    be = backend_of(repo)
     t0 = time.monotonic()
     logs = []
 
     def git(args, timeout=CHECK_TIMEOUT):
-        r = run_git(repo.path, args, timeout, token)
+        r = be.run_git(repo.path, args, timeout, token)
         logs.append(r.render())
         return r
 
@@ -445,9 +1461,9 @@ def pull_repo(repo, ff_only=True, token=None):
     if r.rc != 0:
         return failed(r)
     git_dir = r.out.strip()
-    if os.path.exists(os.path.join(git_dir, "MERGE_HEAD")):
+    if be.exists(be.join(git_dir, "MERGE_HEAD"), token):
         return done(ST_FAIL, MSG_MERGE_PENDING)
-    if any(os.path.exists(os.path.join(git_dir, d)) for d in ("rebase-merge", "rebase-apply")):
+    if any(be.exists(be.join(git_dir, d), token) for d in ("rebase-merge", "rebase-apply")):
         return done(ST_FAIL, MSG_REBASE_PENDING)
 
     r = git(["symbolic-ref", "--short", "-q", "HEAD"])
@@ -546,21 +1562,23 @@ def parse_status_v2(text, info):
     return info
 
 
-def _git_dir(repo_path, git):
-    d = os.path.join(repo_path, ".git")
-    if os.path.isdir(d):
-        return d
+def _git_dir(be, repo_path, git):
+    if not be.remote:
+        d = os.path.join(repo_path, ".git")
+        if os.path.isdir(d):
+            return d
     r = git(["rev-parse", "--absolute-git-dir"])   # .git 为文件（worktree / submodule）
     return r.out.strip() if r.rc == 0 else ""
 
 
 def check_repo(repo, fetch=True, token=None):
     token = token or CancelToken()
+    be = backend_of(repo)
     info = SyncInfo()
     logs = []
 
     def git(args, timeout=CHECK_TIMEOUT):
-        r = run_git(repo.path, args, timeout, token)
+        r = be.run_git(repo.path, args, timeout, token)
         logs.append(r.render())
         return r
 
@@ -582,8 +1600,8 @@ def check_repo(repo, fetch=True, token=None):
                       else classify_error(r.text) or f"git 退出码 {r.rc}")
         return finish()
     parse_status_v2(r.out, info)
-    gd = _git_dir(repo.path, git)
-    info.merging = bool(gd) and os.path.exists(os.path.join(gd, "MERGE_HEAD"))
+    gd = _git_dir(be, repo.path, git)
+    info.merging = bool(gd) and be.exists(be.join(gd, "MERGE_HEAD"), token)
 
     # 只有设置了上游才有比较对象；不带参数的 fetch 取当前分支上游所在的 remote（与 pull 一致）
     if fetch and info.upstream:
@@ -736,9 +1754,10 @@ def _clean_merge_msg(text):
 def list_changes(repo, token=None):
     """读取工作区改动与合并状态，供提交对话框使用（只读）。"""
     cs = ChangeSet(changes=[])
+    be = backend_of(repo)
 
     def git(args, timeout=CHECK_TIMEOUT):
-        return run_git(repo.path, args, timeout, token)
+        return be.run_git(repo.path, args, timeout, token)
 
     r = git(["--no-optional-locks", "status", "--porcelain=v2", "-z"])
     if r.rc != 0 or r.timed_out:
@@ -747,26 +1766,23 @@ def list_changes(repo, token=None):
                     else classify_error(r.text) or f"git 退出码 {r.rc}")
         return cs
     cs.changes = parse_changes_z(r.out)
-    gd = _git_dir(repo.path, git)
-    if gd and os.path.exists(os.path.join(gd, "MERGE_HEAD")):
+    gd = _git_dir(be, repo.path, git)
+    if gd and be.exists(be.join(gd, "MERGE_HEAD"), token):
         cs.merging = True
-        try:
-            with open(os.path.join(gd, "MERGE_MSG"), encoding="utf-8", errors="replace") as f:
-                cs.merge_msg = _clean_merge_msg(f.read())
-        except OSError:
-            pass
+        cs.merge_msg = _clean_merge_msg(be.read_text(be.join(gd, "MERGE_MSG"), token) or "")
     return cs
 
 
 def commit_push_repo(repo, message=None, paths=(), token=None):
     """message 为 None 时只推送（不提交）；paths 为要 git add 的路径（完成合并时可为空）。"""
     token = token or CancelToken()
+    be = backend_of(repo)
     t0 = time.monotonic()
     logs = []
     committed = False
 
     def git(args, timeout=CHECK_TIMEOUT):
-        r = run_git(repo.path, args, timeout, token)
+        r = be.run_git(repo.path, args, timeout, token)
         logs.append(r.render())
         return r
 
@@ -806,29 +1822,30 @@ def commit_push_repo(repo, message=None, paths=(), token=None):
 
     # 2. 提交
     if message is not None:
-        tmp = tempfile.mkdtemp(prefix="bgp_commit_")
+        # 路径与提交说明都用文件传递：不受命令行长度限制、无需转义（远程时写到服务器临时目录）
+        try:
+            tmp, files = be.make_temp({
+                "pathspec": b"\0".join(p.encode("utf-8") for p in paths),
+                "message": (message.strip() + "\n").encode("utf-8")}, token)
+        except (BackendError, OSError) as e:
+            return done(ST_FAIL, f"创建临时文件失败：{e}")
         try:
             if paths:
-                spec = os.path.join(tmp, "pathspec")
-                with open(spec, "wb") as f:   # 用文件传路径：不受命令行长度限制
-                    f.write(b"\0".join(p.encode("utf-8") for p in paths))
+                spec = files["pathspec"]
                 r = git(["--literal-pathspecs", "add", "-A", f"--pathspec-from-file={spec}",
                          "--pathspec-file-nul"])
                 if (x := stopped(r)):
                     return x
                 if r.rc != 0:
                     return done(ST_FAIL, "暂存文件失败：" + (classify_error(r.text) or f"退出码 {r.rc}"))
-            msgf = os.path.join(tmp, "message")
-            with open(msgf, "w", encoding="utf-8", newline="\n") as f:
-                f.write(message.strip() + "\n")
-            r = git(["commit", "-F", msgf], PULL_TIMEOUT)   # 提交钩子可能较慢
+            r = git(["commit", "-F", files["message"]], PULL_TIMEOUT)   # 提交钩子可能较慢
             if (x := stopped(r)):
                 return x
             if r.rc != 0:
                 return done(ST_FAIL, "提交失败：" + (classify_error(r.text) or f"退出码 {r.rc}"))
             committed = True
         finally:
-            _rmtree(tmp)
+            be.remove_temp(tmp)
 
     # 3. 拉取并合并远端，再推送；推送被拒（期间远端又有新提交）时重来一次
     merged = False
@@ -838,8 +1855,8 @@ def commit_push_repo(repo, message=None, paths=(), token=None):
         if (x := stopped(r)):
             return x
         if r.rc != 0:
-            gd = _git_dir(repo.path, git)
-            if gd and os.path.exists(os.path.join(gd, "MERGE_HEAD")):
+            gd = _git_dir(be, repo.path, git)
+            if gd and be.exists(be.join(gd, "MERGE_HEAD"), token):
                 return done(ST_CONFLICT, f"{prefix()}合并远端时产生冲突，请点「编辑冲突」解决，"
                                          "再点「提交并推送」完成合并并推送")
             return done(ST_FAIL, f"{prefix()}拉取远端失败：" + (classify_error(r.text) or f"退出码 {r.rc}"))
@@ -901,6 +1918,8 @@ def config_path():
 
 
 def dir_key(path):
+    if is_remote_location(path):
+        return path.strip()
     return os.path.normcase(os.path.abspath(path))
 
 
@@ -920,7 +1939,8 @@ def load_config():
     except Exception:
         pass
     try:
-        cfg["recent"] = [p for p in cfg["recent"] if isinstance(p, str) and os.path.isdir(p)][:MAX_RECENT]
+        cfg["recent"] = [p for p in cfg["recent"] if isinstance(p, str)
+                         and (is_remote_location(p) or os.path.isdir(p))][:MAX_RECENT]
         cfg["unchecked"] = {k: [n for n in v if isinstance(n, str)]
                             for k, v in cfg["unchecked"].items() if isinstance(v, list)}
         cfg["jobs"] = max(1, min(MAX_JOBS, cfg["jobs"]))
@@ -1005,6 +2025,7 @@ class App:
         self.stale_after = None      # 重新勾选后的补查定时器
         self.pending = None          # 检查进行中时点了拉取/提交推送：检查停止后再执行的回调
         self.op_iid = None           # 正在提交推送的行
+        self.backend = LOCAL         # 当前位置的执行后端（服务器位置为 SSH 会话池）
 
         self._setup_style()
         self._build()
@@ -1014,7 +2035,7 @@ class App:
         self.root.after(100, self._poll)
 
         start = initial_dir or self.cfg.get("last_dir") or ""
-        if start and os.path.isdir(start):
+        if start and (is_remote_location(start) or os.path.isdir(start)):
             self.root.after(50, lambda: self.open_dir(start))
         elif initial_dir:
             self._set_status(f"目录不存在：{initial_dir}")
@@ -1051,6 +2072,8 @@ class App:
         self.dir_box.bind("<<ComboboxSelected>>", lambda e: self.open_dir(self.dir_var.get()))
         self.btn_browse = ttk.Button(top, text="浏览…", command=self.browse)
         self.btn_browse.pack(side="left", padx=2)
+        self.btn_server = ttk.Button(top, text="服务器…", command=self.connect_server)
+        self.btn_server.pack(side="left", padx=2)
         self.btn_rescan = ttk.Button(top, text="重新扫描", command=self.rescan)
         self.btn_rescan.pack(side="left", padx=2)
         self.btn_check = ttk.Button(top, text="检查状态", command=lambda: self.start_check(True))
@@ -1164,7 +2187,8 @@ class App:
     def _update_controls(self):
         busy = self.running or self.scanning
         has_rows = bool(self.rows)
-        for w in [self.btn_browse, self.btn_rescan, self.dir_box, self.ff_check, self.jobs_box,
+        for w in [self.btn_browse, self.btn_server, self.btn_rescan, self.dir_box, self.ff_check,
+                  self.jobs_box,
                   self.interval_box,
                   *self.sel_buttons]:
             w.state(["disabled"] if busy else ["!disabled"])
@@ -1231,6 +2255,8 @@ class App:
         if self.running or self.scanning:
             return
         init = self.root_dir or self.dir_var.get() or os.path.expanduser("~")
+        if is_remote_location(init):
+            init = os.path.expanduser("~")
         path = filedialog.askdirectory(parent=self.root, initialdir=init, title="选择总项目文件夹")
         if path:
             self.open_dir(path)
@@ -1245,18 +2271,30 @@ class App:
         if not path:
             self._set_status("请选择总项目文件夹")
             return
+        if is_remote_location(path):
+            try:
+                server, rpath = parse_location(path)
+            except SshError as e:
+                self._set_status(str(e))
+                return
+            self._open_remote(server, rpath)
+            return
         path = os.path.abspath(os.path.expanduser(path))
         if not os.path.isdir(path):
             self._set_status(f"目录不存在：{path}")
             return
+        gen = self._begin_open(path, os.path.basename(path.rstrip("\\/")) or path)
+        self._set_status(f"正在扫描 {path} …")
+        threading.Thread(target=self._scan_worker, args=(gen, path), daemon=True).start()
+
+    def _begin_open(self, loc, name):
+        """切换到新位置：清空列表、进入扫描中状态，返回本次扫描代号。"""
         self._save_checks()
         self._abandon_check()
-        self.root_dir = path
-        self.dir_var.set(path)
+        self.root_dir = loc
+        self.dir_var.set(loc)
         # 目录名放最前：任务栏会截断长标题，多开时靠它区分；同名目录再靠完整路径区分
-        name = os.path.basename(path.rstrip("\\/")) or path
-        self.root.title(f"{name} - {APP_NAME} - {path}")
-        self._remember_dir(path)
+        self.root.title(f"{name} - {APP_NAME} - {loc}")
         self.tree.delete(*self.tree.get_children())
         self.rows.clear()
         self.run_total = self.run_done = 0
@@ -1265,17 +2303,92 @@ class App:
         self._show_detail()
         self.scanning = True
         self._update_controls()
-        self._set_status(f"正在扫描 {path} …")
         self.scan_gen += 1
-        threading.Thread(target=self._scan_worker, args=(self.scan_gen, path), daemon=True).start()
+        return self.scan_gen
 
     def _scan_worker(self, gen, path):
         try:
-            self.events.put(("scan_done", gen, scan_dir(path)))
+            self.events.put(("scan_done", gen, scan_dir(path), LOCAL))
         except ScanError as e:
             self.events.put(("scan_error", gen, str(e)))
         except Exception as e:
             self.events.put(("scan_error", gen, f"扫描失败：{type(e).__name__}: {e}"))
+
+    def connect_server(self):
+        if self.running or self.scanning:
+            return
+        server, rpath = None, "~"
+        if self.backend.remote and self.root_dir:
+            try:
+                server, rpath = parse_location(self.root_dir)
+            except SshError:
+                pass
+        dlg = ServerDialog(self, server, rpath)
+        if dlg.result is not None:
+            server, rpath, password = dlg.result
+            self._open_remote(server, rpath, password)
+
+    def _open_remote(self, server, rpath, password=None):
+        """登录服务器（首次用密码写入公钥，之后免密）并扫描目录；全部在工作线程中完成。"""
+        loc = format_location(server, rpath)
+        name = f"{posixpath.basename(rpath.rstrip('/')) or rpath}@{server.ip}"
+        be = self.backend if (self.backend.remote and self.backend.server == server) else None
+        gen = self._begin_open(loc, name)
+        self._set_status(f"正在连接 {server.host}:{server.port} 并扫描 {rpath} …")
+        threading.Thread(target=self._remote_worker, args=(gen, server, rpath, password, be),
+                         daemon=True).start()
+
+    def _remote_worker(self, gen, server, rpath, password, be):
+        new = be is None
+        try:
+            if new:
+                ssh_login(server, password)
+                be = open_ssh_backend(server)
+            try:
+                res = be.scan(rpath)
+            except BaseException:
+                if new:
+                    be.close()
+                raise
+            self.events.put(("scan_done", gen, res, be))
+        except NeedPassword as e:
+            self.events.put(("need_password", gen, server, rpath, str(e)))
+        except HostKeyChanged as e:
+            self.events.put(("hostkey", gen, server, rpath, password, e))
+        except SshError as e:
+            msg = f"连接失败：{e}"
+            if e.raw:
+                msg += f"\n\nssh 原始输出：\n{e.raw}"
+            self.events.put(("scan_error", gen, msg))
+        except ScanError as e:
+            self.events.put(("scan_error", gen, str(e)))
+        except Exception as e:
+            self.events.put(("scan_error", gen, f"连接失败：{type(e).__name__}: {e}"))
+
+    def _set_backend(self, be):
+        if be is not self.backend:
+            old, self.backend = self.backend, be
+            old.close()
+
+    def _on_need_password(self, server, rpath, msg):
+        dlg = ServerDialog(self, server, rpath, note=msg, focus_password=True)
+        if dlg.result is not None:
+            server, rpath, password = dlg.result
+            self._open_remote(server, rpath, password)
+
+    def _on_hostkey(self, server, rpath, password, err):
+        fp = f"\n\n服务器当前指纹：{err.fingerprint}" if err.fingerprint else ""
+        if not messagebox.askyesno(
+                APP_NAME, f"{server.host}:{server.port} 的主机指纹与本机记录不一致（服务器重装过，"
+                          f"或存在中间人）。{fp}\n\n确认是自己的服务器后，清除本机记录的旧指纹并重新连接？",
+                icon="warning", parent=self.root):
+            self._set_status(f"连接失败：{err}")
+            return
+        rc, out_text = clear_host_key(server)
+        if rc != 0:
+            self._set_status(f"清除旧指纹失败：{out_text.strip()}")
+            return
+        self._open_remote(server, rpath, password)
 
     def _remember_dir(self, path):
         key = dir_key(path)
@@ -1295,6 +2408,7 @@ class App:
             self.cfg["unchecked"].pop(key, None)
 
     def _on_scan_done(self, res):
+        self._remember_dir(self.root_dir)
         unchecked = set(self.cfg["unchecked"].get(dir_key(self.root_dir), []))
         for i, repo in enumerate(res.repos):
             iid = f"r{i}"
@@ -1411,6 +2525,7 @@ class App:
         self.tree.focus(iid)
         self.menu_iid = iid
         busy = self.running or self.scanning
+        self.menu.entryconfigure(0, label="打开 SSH 终端" if self.backend.remote else "打开目录")
         self.menu.entryconfigure(2, state="disabled" if busy else "normal")
         act = self._row_action(iid)
         self.menu.entryconfigure(3, label=(act + ("…" if act == ACT_COMMIT_PUSH else ""))
@@ -1422,11 +2537,19 @@ class App:
             self.menu.grab_release()
 
     def _open_folder(self, iid):
-        if iid in self.rows:
-            try:
-                os.startfile(self.rows[iid]["repo"].path)
-            except Exception as ex:
-                self._set_status(f"无法打开目录：{ex}")
+        if iid not in self.rows:
+            return
+        repo = self.rows[iid]["repo"]
+        be = backend_of(repo)
+        try:
+            if be.remote:
+                open_ssh_terminal(be.server, repo.path)
+            else:
+                os.startfile(repo.path)
+        except Exception as ex:
+            self._set_status(f"无法打开{'SSH 终端' if be.remote else '目录'}：{ex}")
+            return False
+        return True
 
     def _copy_message(self, iid):
         if iid in self.rows:
@@ -1673,6 +2796,13 @@ class App:
 
     def open_conflict_editor(self, iid):
         repo = self.rows[iid]["repo"]
+        if backend_of(repo).remote:
+            if self._open_folder(iid):
+                self._set_status("已打开 SSH 终端：在服务器上编辑冲突文件并 git add，"
+                                 "再回来点「提交并推送」完成合并")
+            threading.Thread(target=lambda: self.events.put(
+                ("conflict_files", iid, repo.path, list_changes(repo))), daemon=True).start()
+            return
         exe = find_tortoisegit()
         if exe:
             path = os.path.normpath(repo.path)
@@ -1691,6 +2821,19 @@ class App:
                          "再回来点「提交并推送」")
 
     # ---- 状态检查 ----
+    def _on_conflict_files(self, iid, path, cs):
+        r = self.rows.get(iid)
+        if r is None or r["repo"].path != path or not cs.ok:
+            return
+        files = [c.path for c in cs.changes if c.conflict]
+        if not files:
+            return
+        head = f"冲突文件（共 {len(files)} 个，在 SSH 终端中编辑后 git add）：\n" + \
+               "\n".join(f"  {f}" for f in files)
+        r["detail"] = head + ("\n\n" + r["detail"] if r["detail"] else "")
+        if iid in self.tree.selection():
+            self._show_detail()
+
     def _jobs(self):
         try:
             return max(1, min(MAX_JOBS, int(self.jobs_var.get())))
@@ -1751,7 +2894,7 @@ class App:
             res.fetch_error = prev.fetch_error
         r["sync"] = res
         if res.ok and res.branch and res.branch != r["repo"].branch:
-            r["repo"] = Repo(r["repo"].name, r["repo"].path, res.branch)  # 用户在别处切了分支
+            r["repo"] = replace(r["repo"], branch=res.branch)  # 用户在别处切了分支
         self._render_row(iid)
         if iid in self.tree.selection():
             self._show_detail()
@@ -1859,13 +3002,32 @@ class App:
         kind = ev[0]
         if kind in ("scan_done", "scan_error"):
             if ev[1] != self.scan_gen:
+                if kind == "scan_done" and ev[3] is not self.backend:
+                    ev[3].close()
                 return
             self.scanning = False
             if kind == "scan_done":
+                self._set_backend(ev[3])
                 self._on_scan_done(ev[2])
             else:
-                self._set_status(ev[2])
+                first, _, rest = ev[2].partition("\n\n")
+                self._set_status(first)
+                if rest:
+                    self.detail.delete("1.0", "end")
+                    self.detail.insert("1.0", ev[2])
             self._update_controls()
+        elif kind in ("need_password", "hostkey"):
+            if ev[1] != self.scan_gen:
+                return
+            self.scanning = False
+            self._update_controls()
+            self._set_status(str(ev[-1]) if kind == "need_password" else f"连接失败：{ev[5]}")
+            if kind == "need_password":
+                self.root.after_idle(lambda: self._on_need_password(ev[2], ev[3], ev[4]))
+            else:
+                self.root.after_idle(lambda: self._on_hostkey(ev[2], ev[3], ev[4], ev[5]))
+        elif kind == "conflict_files":
+            self._on_conflict_files(ev[1], ev[2], ev[3])
         elif kind == "start":
             if ev[1] in self.rows:
                 self.rows[ev[1]]["status"] = ST_RUN
@@ -1925,10 +3087,74 @@ class App:
         except Exception:
             pass
         self.destroyed = True
+        self.backend.close()
         self.root.destroy()
 
     def run(self):
         self.root.mainloop()
+
+
+class ServerDialog:
+    """模态对话框：填写服务器与目录。result = (Server, 目录, 密码或 None)。
+    密码只用于首次写入公钥，不保存、不显示。"""
+
+    def __init__(self, app, server=None, rpath="~", note="", focus_password=False):
+        self.result = None
+        px = app.px
+        top = self.top = tk.Toplevel(app.root)
+        top.title("连接服务器")
+        top.transient(app.root)
+        top.resizable(False, False)
+        frm = ttk.Frame(top, padding=px(12))
+        frm.pack(fill="both", expand=True)
+        self.vars = {}
+        rows = (("ip", "IP / 主机名：", server.ip if server else ""),
+                ("port", "端口：", str(server.port) if server else "22"),
+                ("user", "账号：", server.user if server else ""),
+                ("password", "密码：", ""),
+                ("path", "服务器目录：", rpath or "~"))
+        entries = {}
+        for i, (key, label, value) in enumerate(rows):
+            ttk.Label(frm, text=label).grid(row=i, column=0, sticky="e", pady=3)
+            v = tk.StringVar(value=value)
+            e = ttk.Entry(frm, textvariable=v, width=40, show="●" if key == "password" else "")
+            e.grid(row=i, column=1, sticky="we", pady=3)
+            self.vars[key] = v
+            entries[key] = e
+        ttk.Label(frm, foreground="#808080", justify="left",
+                  text="密码只在首次连接时用于把本机公钥写入服务器（之后免密登录），不会保存。\n"
+                       "已配置免密的服务器可不填密码。目录以 / 开头，或用 ~ 表示家目录。"
+                  ).grid(row=len(rows), column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.note_var = tk.StringVar(value=note)
+        ttk.Label(frm, textvariable=self.note_var, foreground="#cf222e", wraplength=px(420),
+                  justify="left").grid(row=len(rows) + 1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        btns = ttk.Frame(frm)
+        btns.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="连接", command=self.ok).pack(side="left", padx=6)
+        ttk.Button(btns, text="取消", command=self.cancel).pack(side="left")
+        top.bind("<Return>", lambda e: self.ok())
+        top.bind("<Escape>", lambda e: self.cancel())
+        top.protocol("WM_DELETE_WINDOW", self.cancel)
+        top.grab_set()
+        first = "password" if focus_password else next(
+            (k for k in ("ip", "user") if not self.vars[k].get()), "password")
+        entries[first].focus_set()
+        top.wait_window()
+
+    def ok(self):
+        g = {k: v.get().strip() for k, v in self.vars.items()}
+        try:
+            ip, port, user, _ = validate(g["ip"], g["port"], g["user"], None)
+            path = normalize_remote_path(g["path"])
+        except SshError as e:
+            self.note_var.set(str(e))
+            return
+        self.result = (Server(ip, port, user), path, self.vars["password"].get() or None)
+        self.top.destroy()
+
+    def cancel(self):
+        self.result = None
+        self.top.destroy()
 
 
 class CommitDialog:
@@ -2096,7 +3322,8 @@ def run_cli(argv):
     setup_console()
     p = argparse.ArgumentParser(prog="batch_git_pull.pyw --cli",
                                 description="批量对目录下第一层的 git 仓库执行 git pull")
-    p.add_argument("root", help="总项目文件夹")
+    p.add_argument("root", help="总项目文件夹，或服务器位置 ssh://账号@IP:端口/目录"
+                                "（需先在界面中用密码连接过一次）")
     p.add_argument("--only", help="只拉取指定仓库，逗号分隔")
     p.add_argument("--merge", action="store_true", help="允许合并（默认仅快进 --ff-only）")
     p.add_argument("--jobs", type=int, default=DEFAULT_JOBS, help=f"并发数 1-{MAX_JOBS}")
@@ -2104,8 +3331,33 @@ def run_cli(argv):
                    help="不拉取，只检查状态（git fetch 后比较：待拉取/未推送/未提交）")
     ns = p.parse_args(argv)
 
+    backend = LOCAL
+    shown = ns.root
+    if is_remote_location(ns.root):
+        try:
+            server, rpath = parse_location(ns.root)
+            ssh_login(server)
+        except NeedPassword:
+            out("错误：该服务器尚未配置免密登录，请先在界面中点「服务器…」用密码连接一次")
+            return 2
+        except SshError as e:
+            out(f"错误：连接失败：{e}")
+            if e.raw:
+                out(e.raw)
+            return 2
+        backend = open_ssh_backend(server)
+        ns.root = rpath
+    else:
+        shown = os.path.abspath(ns.root)
     try:
-        res = scan_dir(ns.root)
+        return _cli_main(ns, backend, shown)
+    finally:
+        backend.close()
+
+
+def _cli_main(ns, backend, shown):
+    try:
+        res = scan_dir(ns.root, backend)
     except ScanError as e:
         out(f"错误：{e}")
         return 2
@@ -2119,14 +3371,14 @@ def run_cli(argv):
         if not repos:
             return 2
     if not repos:
-        out(f"{os.path.abspath(ns.root)} 下没有找到 git 仓库")
+        out(f"{shown} 下没有找到 git 仓库")
         return 0
 
     jobs = max(1, min(MAX_JOBS, ns.jobs))
     if ns.status:
-        return _cli_status(ns.root, repos, jobs)
+        return _cli_status(shown, repos, jobs)
     ff_only = not ns.merge
-    out(f"目录：{os.path.abspath(ns.root)}  仓库：{len(repos)}  "
+    out(f"目录：{shown}  仓库：{len(repos)}  "
         f"模式：{'仅快进' if ff_only else '合并'}  并发：{jobs}")
     token = CancelToken()
     results = {}
@@ -2167,7 +3419,7 @@ def run_cli(argv):
 
 def _cli_status(root, repos, jobs):
     """逐行打印 `状态  项目 [分支]`；有检查失败或远端获取失败时退出码 1。"""
-    out(f"目录：{os.path.abspath(root)}  仓库：{len(repos)}  检查状态（含 git fetch）  并发：{jobs}")
+    out(f"目录：{root}  仓库：{len(repos)}  检查状态（含 git fetch）  并发：{jobs}")
     results = {}
     check_many([(r, r) for r in repos], True, jobs, CancelToken(),
                on_result=lambda repo, info: results.__setitem__(repo, info))
@@ -2194,6 +3446,23 @@ def _rmtree(path):
         shutil.rmtree(path, onexc=fix)
     else:
         shutil.rmtree(path, onerror=fix)
+
+
+def _git_sh():
+    """Git for Windows 自带的 sh.exe（自测用它在本机模拟服务器上的 sh 会话）。"""
+    if os.name != "nt":
+        return shutil.which("sh")
+    g = shutil.which("git")
+    if not g:
+        return None
+    d = os.path.dirname(os.path.realpath(g))   # …\Git\cmd、…\Git\ucrt64\bin 等：向上找安装根目录
+    for _ in range(3):
+        d = os.path.dirname(d)
+        for sub in (("usr", "bin", "sh.exe"), ("bin", "sh.exe")):
+            cand = os.path.join(d, *sub)
+            if os.path.isfile(cand):
+                return cand
+    return None
 
 
 def run_selftest():
@@ -2600,6 +3869,157 @@ def run_selftest():
         check("CLI 全部成功 -> 退出码 0", rc == 0, str(rc))
         rc = run_cli([work, "--only", "noupstream"])
         check("CLI 有失败 -> 退出码 1", rc == 1, str(rc))
+
+        out("\n== 服务器位置 ==")
+        sv, sp = parse_location("ssh://root@10.0.0.5:2222/srv/app/")
+        check("解析位置", (sv, sp) == (Server("10.0.0.5", 2222, "root"), "/srv/app"), f"{sv} {sp}")
+        sv, sp = parse_location("ssh://dev@host.example:22/~/projects")
+        check("解析位置: ~ 相对家目录", sp == "~/projects" and sv.port == 22, sp)
+        check("解析位置: 缺省端口与目录", parse_location("ssh://a@1.2.3.4") ==
+              (Server("1.2.3.4", 22, "a"), "~"))
+        check("格式化往返", parse_location(format_location(sv, sp)) == (sv, sp), format_location(sv, sp))
+        check("本地路径不是服务器位置", parse_location(r"E:\x") is None and not is_remote_location("E:/x"))
+        for bad in ("ssh://1.2.3.4/x", "ssh://a@1.2.3.4:99999/x", "ssh://a@1.2.3.4:22/x\ny"):
+            try:
+                parse_location(bad)
+                check(f"非法位置 -> SshError: {bad!r}", False)
+            except SshError:
+                check(f"非法位置 -> SshError: {bad!r}", True)
+        try:
+            normalize_remote_path("srv/app")
+            check("相对路径 -> SshError", False)
+        except SshError:
+            check("相对路径 -> SshError", True)
+        check("location_name", location_name("ssh://a@1.2.3.4:22/srv/app") == "app@1.2.3.4")
+        check("remote_path_arg", remote_path_arg("~") == '"$HOME"' and
+              remote_path_arg("~/a b") == '"$HOME"/\'a b\'' and remote_path_arg("/x'y") == "'/x'\"'\"'y'",
+              remote_path_arg("/x'y"))
+        try:
+            argv = ssh_session_argv(Server("1.2.3.4", 22, "u"))
+            check("会话命令行不含密码、只用密钥", "BatchMode=yes" in " ".join(argv) and
+                  not any("pass" in a.lower() and "=yes" in a.lower() for a in argv), str(argv))
+        except SshError:
+            out("  SKIP  未安装 OpenSSH 客户端")
+        check("classify: SSH 中断优先", classify_error("fatal: x\nSSH 连接中断") == "SSH 连接中断")
+
+        out("\n== 远程后端（本机 sh 模拟服务器会话）==")
+        sh_exe = _git_sh()
+        if not sh_exe:
+            out("  SKIP  未找到 Git 自带的 sh.exe")
+        else:
+            rtmp = os.path.join(tmp, "rtmp")
+            os.makedirs(rtmp)
+            senv = dict(os.environ, TMPDIR=rtmp.replace("\\", "/"))
+            be = ShellBackend([sh_exe], "selftest@local", 4, env=senv)
+            try:
+                rc, o, e, to = be.sh("printf abc; printf err >&2", 30)
+                check("会话: 无结尾换行的输出", (rc, o, e, to) == (0, b"abc", b"err", False), repr((rc, o, e)))
+                rc, o, e, to = be.sh("printf 'a\\000b'; exit_code() { return 7; }; exit_code", 30)
+                check("会话: 输出含 NUL、退出码", rc == 7 and o == b"a\0b", repr((rc, o)))
+                rc, o, e, to = be.sh("cat; echo done", 30)
+                check("会话: 命令读不到 stdin", rc == 0 and o == b"done\n", repr(o))
+                rc, o, e, to = be.sh("sleep 5", 1)
+                check("会话: 超时", rc == -1 and to, repr((rc, to)))
+                rc, o, e, to = be.sh("echo ok", 30)
+                check("会话: 超时后自动新建会话", rc == 0 and o == b"ok\n", repr((rc, o, e)))
+                tok = CancelToken()
+                tok.cancel()
+                r = be.run_git(rtmp, ["status"], 30, tok)
+                check("会话: 已取消的令牌不执行", r.rc == -1, str(r.rc))
+
+                d, fs = be.make_temp({"x": b"\0\xe4\xb8\xad'\"\\$`\n"})
+                check("临时文件: 字节原样写入", fs["x"].startswith(d) and
+                      be.sh("od -An -tx1 " + shlex.quote(fs["x"]), 30)[1].split() ==
+                      [b"00", b"e4", b"b8", b"ad", b"27", b"22", b"5c", b"24", b"60", b"0a"])
+                be.remove_temp(d)
+                check("临时文件: 已删除", not be.exists(d))
+                keep = rtmp.replace("\\", "/")
+                be.remove_temp(keep)
+                check("临时文件: 不删非本工具建的目录", os.path.isdir(rtmp))
+
+                rwork = os.path.join(tmp, "rwork")
+                os.makedirs(os.path.join(rwork, "plain"))
+
+                def rclone(tag, name):
+                    bare, seed = new_remote(tag)
+                    g(rwork, "clone", "-q", bare, os.path.join(rwork, name))
+                    return bare, seed
+
+                b_up, _ = rclone("r_up", "r_up")
+                b_bh, s_bh = rclone("r_behind", "r_behind")
+                push_change(s_bh, "a.txt", "a2\n")
+                b_cn, s_cn = rclone("r_cn", "中文 项目")
+                b_cf, s_cf = rclone("r_conflict", "r_conflict")
+
+                try:
+                    be.scan(rwork.replace("\\", "/") + "/not_exist")
+                    check("远程扫描: 目录不存在 -> ScanError", False)
+                except ScanError as e:
+                    check("远程扫描: 目录不存在 -> ScanError", "不存在" in str(e), str(e))
+                res = be.scan(rwork.replace("\\", "/"))
+                rr = {x.name: x for x in res.repos}
+                check("远程扫描: 仓库与分支", sorted(rr) == sorted(["r_up", "r_behind", "中文 项目",
+                                                                "r_conflict"]) and
+                      all(x.branch == "main" and x.backend is be for x in res.repos) and res.ignored == 1,
+                      f"{sorted(rr)} {[x.branch for x in res.repos]} {res.ignored}")
+
+                r = pull_repo(rr["r_up"])
+                check("远程: 已是最新", r.status == ST_UPTODATE, f"{r.status} {r.message}")
+                r = pull_repo(rr["r_behind"])
+                check("远程: 拉取 +1", r.status == ST_UPDATED and "+1" in r.message,
+                      f"{r.status} {r.message}")
+                r = pull_repo(rr["r_up"], True, tok)
+                check("远程: 已取消", r.status == ST_CANCEL, r.status)
+
+                cn = os.path.join(rwork, "中文 项目")
+                os.makedirs(os.path.join(cn, "新 目录"))
+                write(os.path.join(cn, "新 目录", "n.txt"), "n\n")
+                write(os.path.join(cn, "b.txt"), "local b\n")
+                s = check_repo(rr["中文 项目"], fetch=True)
+                check("远程: 检查到改动", sync_action(s) == ACT_COMMIT_PUSH, sync_text(s))
+                cs = list_changes(rr["中文 项目"])
+                check("远程: list_changes", sorted(c.path for c in cs.changes) == ["b.txt", "新 目录/"],
+                      str([c.path for c in cs.changes]))
+                r = commit_push_repo(rr["中文 项目"], "远程提交 '引号' $HOME `x`\n\n#1 正文", ["新 目录/"])
+                check("远程: 提交并推送", r.status == ST_PUSHED, f"{r.status} {r.message}")
+                check("远程: 提交说明原样",
+                      g(b_cn, "log", "-1", "--format=%B", "main").strip() ==
+                      "远程提交 '引号' $HOME `x`\n\n#1 正文", g(b_cn, "log", "-1", "--format=%B", "main"))
+                check("远程: 未勾选的文件未提交", check_repo(rr["中文 项目"], fetch=False).changed == 1)
+                check("远程: 临时目录已清理", os.listdir(rtmp) == [], str(os.listdir(rtmp)))
+
+                cf = os.path.join(rwork, "r_conflict")
+                push_change(s_cf, "a.txt", "remote\n")
+                write(os.path.join(cf, "a.txt"), "local\n")
+                r = commit_push_repo(rr["r_conflict"], "local change", ["a.txt"])
+                check("远程: 冲突", r.status == ST_CONFLICT, f"{r.status} {r.message}")
+                s = check_repo(rr["r_conflict"], fetch=False)
+                check("远程: 合并中 -> 编辑冲突", s.merging and sync_action(s) == ACT_RESOLVE, sync_text(s))
+                r = pull_repo(rr["r_conflict"])
+                check("远程: 合并中拒绝拉取", r.status == ST_FAIL and r.message == MSG_MERGE_PENDING,
+                      r.message)
+                write(os.path.join(cf, "a.txt"), "resolved\n")
+                g(cf, "add", "a.txt")
+                cs = list_changes(rr["r_conflict"])
+                check("远程: 读取合并说明", cs.merging and cs.merge_msg.startswith("Merge"), repr(cs.merge_msg))
+                r = commit_push_repo(rr["r_conflict"], cs.merge_msg, [])
+                check("远程: 解决后推送", r.status == ST_PUSHED and
+                      g(b_cf, "show", "main:a.txt") == "resolved", f"{r.status} {r.message}")
+
+                ns = argparse.Namespace(root=rwork.replace("\\", "/"), only="r_up,r_behind",
+                                        merge=False, jobs=2, status=False)
+                check("远程 CLI 拉取 -> 退出码 0", _cli_main(ns, be, "ssh://selftest") == 0)
+            finally:
+                be.close()
+            try:
+                be.sh("echo x", 5)
+                check("关闭后 -> BackendError", False)
+            except BackendError:
+                check("关闭后 -> BackendError", True)
+            dead = ShellBackend([sh_exe, "-c", "echo boom >&2; exit 1"], "x", 1, env=senv)
+            r = dead.run_git(rtmp, ["status"], 10)
+            check("会话启动失败 -> 错误可读", r.rc == 255 and "boom" in r.err, r.err)
+            dead.close()
     except Exception:
         failed.append("自测异常")
         out(traceback.format_exc())
