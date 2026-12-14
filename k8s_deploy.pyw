@@ -2812,7 +2812,14 @@ def run_gui(initial_dir=None):
                                ("ak", "Access Key"), ("token", "Secret Key")):
                 ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=px(3))
                 e = ttk.Entry(form, textvariable=self.v[key], width=52, show="•" if key == "token" else "")
-                e.grid(row=row, column=1, columnspan=2, sticky="we", pady=px(3))
+                e.grid(row=row, column=1, sticky="we", pady=px(3))
+                if key == "token":
+                    self.sk_entry = e
+                    self.sk_show = tk.BooleanVar()
+                    ttk.Checkbutton(form, text="显示", variable=self.sk_show, command=lambda: self.sk_entry.configure(
+                        show="" if self.sk_show.get() else "•")).grid(row=row, column=2, sticky="w", padx=(px(4), 0))
+                else:
+                    e.grid(columnspan=2)
                 row += 1
             self.token_hint = ttk.Label(form, text="", style="Hint.TLabel")
             self.token_hint.grid(row=row, column=1, columnspan=2, sticky="w")
@@ -2829,7 +2836,7 @@ def run_gui(initial_dir=None):
                 row=row, column=1, columnspan=2, sticky="w")
             row += 1
             ttk.Label(form, style="Hint.TLabel", justify="left", wraplength=px(640), text=(
-                "API 密钥获取：Rancher 右上角头像 →「账户 & API 密钥」→「创建 API 密钥」，作用域选「无范围」或目标集群。"
+                "API 密钥获取：Rancher 右上角头像 →「账户 & API 密钥」→「创建 API 密钥」，作用域选「无范围」（选了某个集群的密钥不能「获取集群列表」，需手填集群 ID）。"
                 "创建后把页面上的「Access Key」「Secret Key」分别填到上面两栏；"
                 "也可以把「持有者令牌」整串（token-xxxxx:yyyy…）直接粘到 Access Key 栏，会自动拆分。"
                 "密钥用 Windows 账户加密保存在本机，不会以明文落盘。\n"
@@ -2888,6 +2895,8 @@ def run_gui(initial_dir=None):
 
         def _cluster_id(self):
             s = self.v["cluster"].get().strip()
+            if "/" in s:  # 粘的是浏览器里集群页面的地址
+                s = normalize_server(s)[1]
             m = re.search(r"\(([^()]+)\)\s*$", s)
             cid = m.group(1) if m else s
             name = next((n for i, n, _ in self.clusters if i == cid), s[:m.start()].strip() if m else "")
@@ -2895,9 +2904,11 @@ def run_gui(initial_dir=None):
 
         def _token(self):
             """由 Access Key / Secret Key 两栏拼出持有者令牌 ak:sk；返回 (令牌, 错误提示)。"""
-            ak, sk = (self.v[k].get().strip() for k in ("ak", "token"))
-            if ak.lower().startswith("bearer "):
-                ak = ak[7:].strip()
+            # 复制时常夹带换行/空格/零宽字符，令牌本身不含任何空白
+            ak, sk = ("".join(ch for ch in self.v[k].get() if ch.isprintable() and not ch.isspace())
+                      for k in ("ak", "token"))
+            if ak.lower().startswith("bearer") and ak[6:].startswith("token-"):  # 空白已去掉
+                ak = ak[6:]
             if ":" in ak:  # 粘的是「持有者令牌」整串
                 ak, _, sk2 = ak.partition(":")
                 sk = sk2.strip() or sk
@@ -2943,7 +2954,13 @@ def run_gui(initial_dir=None):
                 self.status.configure(text=f"找到 {len(cl)} 个集群", foreground="#107010")
             self.app.bg(api.clusters, lambda r: self.winfo_exists() and done(r),
                         lambda m: self.winfo_exists() and self.status.configure(
-                            text="获取失败：" + m + "（可直接填写集群 ID，如 c-xxxxx 或 local）", foreground="#c00000"))
+                            text="获取失败：" + m + ("\n可能原因：① 创建 API 密钥时作用域选了某个集群——这种密钥不能列集群，"
+                                                  "请在集群栏直接填集群 ID（浏览器打开该集群时地址里 /c/ 后面那段，如 c-xxxxx，"
+                                                  "也可整段粘贴地址），再点「测试连接」；② Secret Key 没粘完整（勾「显示」核对）；"
+                                                  "③ 密钥已过期或已删除。"
+                                                  if "401" in m or "认证失败" in m else
+                                                  "（可直接填写集群 ID，如 c-xxxxx 或 local）"),
+                            foreground="#c00000", wraplength=self.app.px(860), justify="left"))
 
         def test(self):
             try:
