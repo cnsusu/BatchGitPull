@@ -8,7 +8,7 @@ K8sDeploy —— 通过 Rancher API Key 把一个目录里的 k8s yaml 清单部
   自测             python k8s_deploy.pyw --selftest
 
 功能：
-  * 环境：Rancher 地址 + API Key（Bearer Token）+ 集群，可保存多套（测试/生产）；Token 用 Windows DPAPI 加密保存。
+  * 环境：Rancher 地址 + API 密钥（Access Key + Secret Key）+ 集群，可保存多套（测试/生产）；Token 用 Windows DPAPI 加密保存。
   * 部署页：选目录 → 勾选清单文件 → 列出需要填写的参数（<占位符>/${占位符}、镜像、ConfigMap、环境变量、
     副本数、HPA、资源、Service 端口、Ingress 域名等），可一键读取线上当前值；检查（服务端 dry-run）→ 部署 →
     监视滚动发布，Pod 拉镜像失败/崩溃时自动输出原因和日志。
@@ -2804,11 +2804,12 @@ def run_gui(initial_dir=None):
             ttk.Button(lbb, text="删除", command=self.delete).pack(side="left", padx=px(4))
             form = ttk.Frame(b)
             form.pack(side="left", fill="both", expand=True, padx=(px(10), 0))
-            self.v = {k: tk.StringVar() for k in ("name", "server", "token", "cluster")}
+            self.v = {k: tk.StringVar() for k in ("name", "server", "ak", "token", "cluster")}
             self.insecure = tk.BooleanVar()
             self.prod = tk.BooleanVar()
             row = 0
-            for key, label in (("name", "名称"), ("server", "Rancher 地址"), ("token", "API Key（Bearer Token）")):
+            for key, label in (("name", "名称"), ("server", "Rancher 地址"),
+                               ("ak", "Access Key"), ("token", "Secret Key")):
                 ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=px(3))
                 e = ttk.Entry(form, textvariable=self.v[key], width=52, show="•" if key == "token" else "")
                 e.grid(row=row, column=1, columnspan=2, sticky="we", pady=px(3))
@@ -2827,10 +2828,12 @@ def run_gui(initial_dir=None):
             ttk.Checkbutton(form, text="生产环境（部署前需输入命名空间确认，界面红色提示）", variable=self.prod).grid(
                 row=row, column=1, columnspan=2, sticky="w")
             row += 1
-            ttk.Label(form, style="Hint.TLabel", justify="left", wraplength=px(480), text=(
-                "API Key 获取：Rancher 右上角头像 →「账户 & API 密钥」→「创建 API 密钥」，作用域选「无范围」或目标集群，"
-                "创建后复制「Bearer Token」（形如 token-xxxxx:yyyyyyyy）。Token 用 Windows 账户加密保存在本机，"
-                "不会以明文落盘。Rancher 地址填浏览器里打开 Rancher 的地址即可，如 https://192.168.1.211")).grid(
+            ttk.Label(form, style="Hint.TLabel", justify="left", wraplength=px(640), text=(
+                "API 密钥获取：Rancher 右上角头像 →「账户 & API 密钥」→「创建 API 密钥」，作用域选「无范围」或目标集群。"
+                "创建后把页面上的「Access Key」「Secret Key」分别填到上面两栏；"
+                "也可以把「持有者令牌」整串（token-xxxxx:yyyy…）直接粘到 Access Key 栏，会自动拆分。"
+                "密钥用 Windows 账户加密保存在本机，不会以明文落盘。\n"
+                "Rancher 地址填浏览器里打开 Rancher 的地址即可，如 https://192.168.1.211")).grid(
                 row=row, column=0, columnspan=3, sticky="w", pady=(px(8), 0))
             row += 1
             self.status = ttk.Label(form, text="")
@@ -2859,7 +2862,9 @@ def run_gui(initial_dir=None):
             self.v["name"].set(p["name"])
             self.v["server"].set(p["server"])
             self.v["token"].set("")
-            self.token_hint.configure(text="已保存（留空表示不修改）" if p.get("token") else "未保存 Token")
+            saved = unseal(p["token"]) if p.get("token") else ""
+            self.v["ak"].set(saved.partition(":")[0])
+            self.token_hint.configure(text="Secret Key 已加密保存（留空表示不修改）" if saved else "未保存密钥")
             cid, cname = p.get("cluster_id", ""), p.get("cluster_name", "")
             self.v["cluster"].set(f"{cname} ({cid})" if cname and cname != cid else cid)
             self.insecure.set(bool(p.get("insecure")))
@@ -2889,20 +2894,36 @@ def run_gui(initial_dir=None):
             return cid, name or cid
 
         def _token(self):
-            t = self.v["token"].get().strip()
-            if t.lower().startswith("bearer "):
-                t = t[7:].strip()
-            if not t and self.cur and self.cur.get("token"):
-                t = unseal(self.cur["token"])
-            return t
+            """由 Access Key / Secret Key 两栏拼出持有者令牌 ak:sk；返回 (令牌, 错误提示)。"""
+            ak, sk = (self.v[k].get().strip() for k in ("ak", "token"))
+            if ak.lower().startswith("bearer "):
+                ak = ak[7:].strip()
+            if ":" in ak:  # 粘的是「持有者令牌」整串
+                ak, _, sk2 = ak.partition(":")
+                sk = sk2.strip() or sk
+                ak = ak.strip()
+            if ":" in sk:
+                return "", "Secret Key 栏里不应有冒号：持有者令牌请粘到 Access Key 栏"
+            saved = unseal(self.cur["token"]) if self.cur and self.cur.get("token") else ""
+            if not sk and saved:
+                s_ak, _, s_sk = saved.partition(":")
+                if not ak or ak == s_ak:
+                    return saved, ""
+            if not ak and not sk:
+                return "", "请填写 Access Key 和 Secret Key（Rancher「API 密钥: 创建」页面上的两项）"
+            if not ak:
+                return "", "请填写 Access Key（形如 token-xxxxx）"
+            if not sk:
+                return "", "请填写 Secret Key（Access Key 下面那一长串）"
+            return f"{ak}:{sk}", ""
 
         def _api(self, with_cluster=True):
             server, cid_url = normalize_server(self.v["server"].get())
             if not server:
                 raise ValueError("请填写 Rancher 地址")
-            token = self._token()
-            if not token:
-                raise ValueError("请填写 API Key")
+            token, err = self._token()
+            if err:
+                raise ValueError(err)
             cid = self._cluster_id()[0] if with_cluster else ""
             return KubeApi(server, token, cid or cid_url, not self.insecure.get())
 
@@ -2958,14 +2979,11 @@ def run_gui(initial_dir=None):
                 self.status.configure(text="请选择或填写集群（点「获取集群列表」）", foreground="#c00000")
                 return
             p = self.cur if self.cur is not None else {}
-            tok = self.v["token"].get().strip()
-            if tok.lower().startswith("bearer "):
-                tok = tok[7:].strip()
-            if tok:
-                p["token"] = seal(tok)
-            if not p.get("token"):
-                self.status.configure(text="请填写 API Key", foreground="#c00000")
+            tok, err = self._token()
+            if err:
+                self.status.configure(text=err, foreground="#c00000")
                 return
+            p["token"] = seal(tok)
             old_name = p.get("name")
             p.update(name=name, server=server, cluster_id=cid, cluster_name=cname,
                      insecure=self.insecure.get(), prod=self.prod.get())
