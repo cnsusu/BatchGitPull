@@ -129,3 +129,35 @@ BatchGitPull 的「服务器…」已内置同样的免密配置流程，只管�
 原理是「复制 + 目录联接」：robocopy 完整复制到目标（保留权限、所有者、时间戳和目录联接），逐文件校验后，把原目录改名为备份，在原位置建立指向新位置的目录联接。程序和注册表仍按原路径访问，数据实际存放在新磁盘上。确认用户登录正常后，点「删除旧备份」才会释放 C 盘空间。支持失败自动回滚、断点续传和「还原到原位置」。
 
 迁移用户目录时，该用户必须已注销，需要用另一个管理员账户运行本工具。具体步骤见界面上的「操作说明」。迁移记录和日志保存在 `%ProgramData%\DirMigrate`。自测命令：`python dir_migrate.pyw --selftest`，只使用临时目录。
+
+## 附带工具：Rancher K8s 清单部署（k8s_deploy.pyw）
+
+双击 `k8s_deploy.pyw`（或 `pythonw k8s_deploy.pyw 清单目录`）。它用 Rancher API Key 把一个目录里的 k8s yaml 清单部署到集群，过程中不需要 kubectl。
+
+1. **环境管理**：填 Rancher 地址和 API Key，点「获取集群列表」选好集群，再点「测试连接」确认能连上。API Key 在 Rancher 右上角头像 →「账户 & API 密钥」→「创建 API 密钥」里生成，复制其中的 Bearer Token 即可。可以保存多套环境；勾选「生产环境」后，部署前必须输入命名空间名确认。
+2. **部署页**：选择清单目录（如 `deploy/k8s`），点击文件前的方框勾选要部署的清单。默认规则：
+   - 只勾顶层文件；
+   - 不勾 `*example*`；
+   - 同时有 `test.yaml` 和 `prod.yaml` 时，按环境的「生产环境」标记二选一。
+3. **参数列表**：工具会列出需要填写的参数，双击即可修改。参数包括：
+   - 占位符：`<COMMIT_SHA>`、`<xxx-secret>`、`${X}`，必须填写；
+   - 镜像、ConfigMap 键值、环境变量、副本数、资源配额、HPA、PDB、Service 端口、Ingress 域名。
+
+   点「读取线上值」后可以对照线上当前值，「占位符全部填线上值」可以一键沿用线上版本。改动只在渲染时生效，**不会改写清单文件**。
+4. **检查**会做两件事：
+   - 本地预检：缺失的 Secret、ConfigMap 或键，selector 冲突，HPA 与 replicas 冲突，以及重复资源；
+   - 服务端 dry-run 校验。
+
+   全程不修改集群。
+5. **部署**按依赖顺序做服务端 apply（先 ConfigMap/Secret，然后 Service、Deployment，最后 HPA、PDB、Ingress），然后监视滚动发布：
+   - 只有 ConfigMap/Secret 变化时，会自动滚动重启引用它的工作负载；
+   - Pod 出现拉镜像失败、崩溃或无法调度时，直接输出原因和崩溃前的日志。
+6. **仅更新镜像**模式只改已有工作负载的容器镜像，适用于在 Rancher 界面创建、selector 与清单不同的工作负载。
+
+「工作负载」页提供滚动重启、回滚到历史版本、修改镜像、伸缩和查看 Pod 日志。「配置与密钥」页提供：
+
+- 查看、新建、修改 ConfigMap 与 Secret，并列出清单引用但集群中缺失的项；
+- 按 `KEY=VALUE` 批量导入；
+- 新建镜像仓库密钥。
+
+配置保存在 `%APPDATA%\K8sDeploy\config.json`。API Key 用 Windows DPAPI 加密，只有当前 Windows 用户能解密。Secret 的值只发送到集群，不保存在本机。自测命令：`python k8s_deploy.pyw --selftest`，它使用内置的模拟 API，不访问真实集群。
