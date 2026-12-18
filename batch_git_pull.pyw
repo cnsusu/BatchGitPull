@@ -1189,9 +1189,15 @@ def open_ssh_terminal(server, path=None):
 # ---- ~/.ssh/config 自动管理区与服务器记录（格式与 ssh_key_manage.pyw 一致，两边可互相识别） ----
 
 def render_block(hosts):
+    """同一 IP 只有一条记录时，裸 IP 也作为 Host 名；同 IP 多端口时只用别名。"""
+    ip_count, aliases = {}, {h["alias"] for h in hosts}
+    for h in hosts:
+        ip_count[h["ip"]] = ip_count.get(h["ip"], 0) + 1
     lines = [MARK_BEGIN]
     for h in sorted(hosts, key=lambda x: x["alias"]):
-        names = [h["alias"]] if h["alias"] == h["ip"] else [h["alias"], h["ip"]]
+        names = [h["alias"]]
+        if h["alias"] != h["ip"] and ip_count[h["ip"]] == 1 and h["ip"] not in aliases:
+            names.append(h["ip"])
         lines += [f"Host {' '.join(names)}",
                   f"    HostName {h['ip']}",
                   f"    Port {h['port']}",
@@ -1262,6 +1268,23 @@ def validate(ip, port, user, alias):
     return ip, port, user, alias
 
 
+def km_host_key(ip, port):
+    return f"{ip}:{int(port)}"
+
+
+def km_alias_taken(alias, ip, others):
+    return any(alias == o.get("alias") or (alias == o.get("ip") and o.get("ip") != ip) for o in others)
+
+
+def km_default_alias(ip, port, others):
+    cands = [] if any(o.get("ip") == ip for o in others) else [ip]
+    cands.append(re.sub(r"[^A-Za-z0-9_.\-]", "-", f"{ip}-{port}"))
+    for a in cands:
+        if not km_alias_taken(a, ip, others):
+            return a
+    return cands[-1]
+
+
 _km_lock = threading.Lock()
 
 
@@ -1278,28 +1301,36 @@ def km_record_ok(server, path=None):
             pass
         if not isinstance(data, dict):
             data = {}
-        hosts = data.get("hosts") if isinstance(data.get("hosts"), dict) else {}
+        raw = data.get("hosts") if isinstance(data.get("hosts"), dict) else {}
+        hosts = {}   # 按 IP + 端口为键（旧版以 IP 为键，顺带迁移）
+        for k, o in raw.items():
+            if not isinstance(o, dict):
+                continue
+            try:
+                hosts[km_host_key(o.get("ip") or k, o.get("port", 22))] = dict(o, ip=str(o.get("ip") or k))
+            except (TypeError, ValueError):
+                continue
         data["hosts"] = hosts
-        h = hosts.get(server.ip) if isinstance(hosts.get(server.ip), dict) else {}
-        alias = h.get("alias") or server.ip
-        taken = any(ip != server.ip and isinstance(o, dict) and alias in (o.get("alias"), ip)
-                    for ip, o in hosts.items())
-        if taken or not RE_ALIAS.match(str(alias)):
-            alias = server.ip
+        key = km_host_key(server.ip, server.port)
+        h = hosts.get(key, {})
+        others = [o for k, o in hosts.items() if k != key]
+        alias = h.get("alias")
+        if not alias or km_alias_taken(alias, server.ip, others) or not RE_ALIAS.match(str(alias)):
+            alias = km_default_alias(server.ip, server.port, others)
         h.update(ip=server.ip, port=server.port, user=server.user, alias=alias, deployed=True,
                  status=KM_ST_OK, message="免密登录已生效（BatchGitPull）", checked_at=int(time.time()))
-        hosts[server.ip] = h
+        hosts[key] = h
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
         deployed = []
-        for ip, o in hosts.items():
-            if not (isinstance(o, dict) and o.get("deployed")):
+        for o in hosts.values():
+            if not o.get("deployed"):
                 continue
             try:
-                v = validate(ip, o.get("port", 22), o.get("user", ""), o.get("alias", ""))
+                v = validate(o["ip"], o.get("port", 22), o.get("user", ""), o.get("alias", ""))
             except SshError:
                 continue
             deployed.append({"ip": v[0], "port": v[1], "user": v[2], "alias": v[3]})
@@ -3894,6 +3925,27 @@ def run_selftest():
         check("remote_path_arg", remote_path_arg("~") == '"$HOME"' and
               remote_path_arg("~/a b") == '"$HOME"/\'a b\'' and remote_path_arg("/x'y") == "'/x'\"'\"'y'",
               remote_path_arg("/x'y"))
+        # 与 SshKeyManage 共享的服务器记录：同一 IP 多端口各存一条，旧版按 IP 为键的记录可迁移
+        global ssh_dir
+        real_ssh_dir = ssh_dir
+        ssh_dir = lambda: os.path.join(tmp, "kmssh")  # noqa: E731
+        try:
+            kmp = os.path.join(tmp, "km", "hosts.json")
+            os.makedirs(os.path.dirname(kmp))
+            with open(kmp, "w", encoding="utf-8") as f:
+                json.dump({"hosts": {"10.9.9.9": {"ip": "10.9.9.9", "port": 2222, "user": "admin",
+                                                  "alias": "10.9.9.9", "deployed": True}}}, f)
+            km_record_ok(Server("10.9.9.9", 2224, "admin"), kmp)
+            with open(kmp, encoding="utf-8") as f:
+                kh = json.load(f)["hosts"]
+            check("服务器记录：同 IP 多端口", sorted(kh) == ["10.9.9.9:2222", "10.9.9.9:2224"] and
+                  kh["10.9.9.9:2224"]["alias"] == "10.9.9.9-2224", str(kh))
+            with open(ssh_config_path(), encoding="utf-8") as f:
+                kc = f.read()
+            check("ssh config：同 IP 多端口只用别名", "Host 10.9.9.9\n" in kc and "Host 10.9.9.9-2224\n" in kc
+                  and "Port 2224" in kc, kc)
+        finally:
+            ssh_dir = real_ssh_dir
         try:
             argv = ssh_session_argv(Server("1.2.3.4", 22, "u"))
             check("会话命令行不含密码、只用密钥", "BatchMode=yes" in " ".join(argv) and

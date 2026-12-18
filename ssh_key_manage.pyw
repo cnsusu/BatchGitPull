@@ -15,7 +15,7 @@ SshKeyManage —— 一键给多台 Linux 服务器配置 SSH 免密登录（Win
 
 只依赖 Python 标准库 + Windows 自带 OpenSSH（ssh.exe / ssh-keygen.exe）。
 密码只在内存中使用一次，通过 SSH_ASKPASS 交给 ssh，不落盘、不写日志、不出现在命令行。
-服务器记录按 IP 保存在 %APPDATA%\\SshKeyManage\\hosts.json（不含密码）。
+服务器记录按 IP + 端口保存在 %APPDATA%\\SshKeyManage\\hosts.json（不含密码）。
 """
 
 import json
@@ -426,9 +426,15 @@ def clear_host_key(h):
 # ---------------------------------------------------------------------------
 
 def render_block(hosts):
+    """同一 IP 只有一条记录时，裸 IP 也作为 Host 名；同 IP 多端口时只用别名，避免 IP 指向不确定。"""
+    ip_count, aliases = {}, {h["alias"] for h in hosts}
+    for h in hosts:
+        ip_count[h["ip"]] = ip_count.get(h["ip"], 0) + 1
     lines = [MARK_BEGIN]
     for h in sorted(hosts, key=lambda x: x["alias"]):
-        names = [h["alias"]] if h["alias"] == h["ip"] else [h["alias"], h["ip"]]
+        names = [h["alias"]]
+        if h["alias"] != h["ip"] and ip_count[h["ip"]] == 1 and h["ip"] not in aliases:
+            names.append(h["ip"])
         lines += [f"Host {' '.join(names)}",
                   f"    HostName {h['ip']}",
                   f"    Port {h['port']}",
@@ -485,8 +491,27 @@ def write_ssh_config(hosts):
 
 
 # ---------------------------------------------------------------------------
-# 服务器记录（按 IP 保存，不含密码）
+# 服务器记录（按 IP + 端口保存，不含密码；同一 IP 可有多个端口）
 # ---------------------------------------------------------------------------
+
+def host_key(ip, port):
+    return f"{ip}:{int(port)}"
+
+
+def alias_taken(alias, ip, others):
+    """别名不能与其他记录的别名重复，也不能是另一台服务器的 IP。"""
+    return any(alias == o.get("alias") or (alias == o.get("ip") and o.get("ip") != ip) for o in others)
+
+
+def default_alias(ip, port, others):
+    """IP 只有这一条记录时别名就是 IP；同 IP 多端口时用 IP-端口。"""
+    cands = [] if any(o.get("ip") == ip for o in others) else [ip]
+    cands.append(re.sub(r"[^A-Za-z0-9_.\-]", "-", f"{ip}-{port}"))
+    for a in cands:
+        if not alias_taken(a, ip, others):
+            return a
+    return cands[-1]
+
 
 def validate(ip, port, user, alias):
     ip, user, alias = ip.strip(), user.strip(), (alias or "").strip() or ip.strip()
@@ -517,12 +542,12 @@ class Store:
         try:
             with open(self.path, encoding="utf-8") as f:
                 data = json.load(f)
-            for ip, h in (data.get("hosts") or {}).items():
+            for key, h in (data.get("hosts") or {}).items():   # 旧版以 IP 为键，记录里的 ip 字段才是准的
                 try:
-                    v = validate(ip, h.get("port", 22), h.get("user", ""), h.get("alias", ""))
-                except KmError:
+                    v = validate(str(h.get("ip") or key), h.get("port", 22), h.get("user", ""), h.get("alias", ""))
+                except (KmError, AttributeError):
                     continue
-                self.hosts[v[0]] = {
+                self.hosts[host_key(v[0], v[1])] = {
                     "ip": v[0], "port": v[1], "user": v[2], "alias": v[3],
                     "deployed": bool(h.get("deployed")),
                     "status": h.get("status") if h.get("status") in (ST_NONE, ST_OK, ST_FAIL) else ST_NONE,
@@ -544,42 +569,55 @@ class Store:
                 json.dump(data, f, ensure_ascii=False, indent=2)
             os.replace(tmp, self.path)
 
-    def get(self, ip):
+    def get(self, key):
         with self.lock:
-            h = self.hosts.get(ip)
+            h = self.hosts.get(key)
             return dict(h) if h else None
 
     def all(self):
         with self.lock:
-            return [dict(h) for h in sorted(self.hosts.values(), key=lambda x: x["ip"])]
+            return [dict(h) for h in sorted(self.hosts.values(), key=lambda x: (x["ip"], x["port"]))]
+
+    def keys(self):
+        with self.lock:
+            return [host_key(h["ip"], h["port"]) for h in self.all()]
 
     def upsert(self, ip, port, user, alias):
-        ip, port, user, alias = validate(ip, port, user, alias)
+        """按 IP + 端口新增或更新；改端口即新增一条记录，原端口的记录保留。别名留空自动生成。"""
+        ip, port, user, _ = validate(ip, port, user, alias)
+        key = host_key(ip, port)
+        alias = (alias or "").strip()
         with self.lock:
-            for other in self.hosts.values():
-                if other["ip"] != ip and alias in (other["alias"], other["ip"]):
-                    raise KmError(f"别名「{alias}」已被 {other['ip']} 使用")
-            h = self.hosts.get(ip)
-            changed = h is not None and (h["port"], h["user"]) != (port, user)
+            h = self.hosts.get(key)
+            others = [o for k, o in self.hosts.items() if k != key]
+            if not alias:
+                auto = (ip, default_alias(ip, port, []), default_alias(ip, port, [{"ip": ip}]))
+                keep = h is not None and h["alias"] in auto and not alias_taken(h["alias"], ip, others)
+                alias = h["alias"] if keep else default_alias(ip, port, others)
+            validate(ip, port, user, alias)
+            for other in others:
+                if alias_taken(alias, ip, [other]):
+                    raise KmError(f"别名「{alias}」已被 {other['ip']}:{other['port']} 使用")
+            changed = h is not None and h["user"] != user
             if h is None:
-                h = {"ip": ip, "deployed": False, "status": ST_NONE, "message": "", "checked_at": 0}
-                self.hosts[ip] = h
-            h.update(port=port, user=user, alias=alias)
-            if changed:   # 换了端口/账号，之前的部署结论不再可信
-                h.update(deployed=False, status=ST_NONE, message="账号或端口已修改，需重新部署")
+                h = {"ip": ip, "port": port, "deployed": False, "status": ST_NONE, "message": "", "checked_at": 0}
+                self.hosts[key] = h
+            h.update(user=user, alias=alias)
+            if changed:   # 换了账号，之前的部署结论不再可信
+                h.update(deployed=False, status=ST_NONE, message="账号已修改，需重新部署")
             self.save()
             self.sync_config()
             return dict(h)
 
-    def update(self, ip, **kw):
+    def update(self, key, **kw):
         with self.lock:
-            if ip in self.hosts:
-                self.hosts[ip].update(kw)
+            if key in self.hosts:
+                self.hosts[key].update(kw)
                 self.save()
 
-    def delete(self, ip):
+    def delete(self, key):
         with self.lock:
-            self.hosts.pop(ip, None)
+            self.hosts.pop(key, None)
             self.save()
             self.sync_config()
 
@@ -597,12 +635,12 @@ def _log_fixed(out, tag, log):
         log(f"{tag} 已自动收紧本机文件权限（仅当前用户可访问）：{p}")
 
 
-def do_deploy(store, ip, password, log):
-    h = store.get(ip)
-    tag = f"[{ip}]"
+def do_deploy(store, key, password, log):
+    h = store.get(key)
+    tag = f"[{key}]"
     pub = ensure_key(log)
     if password:
-        log(f"{tag} 使用密码登录 {h['user']}@{ip}:{h['port']}，写入公钥…")
+        log(f"{tag} 使用密码登录 {h['user']}@{h['ip']}:{h['port']}，写入公钥…")
         rc, out = ssh_password(h, add_key_script(pub), password)
         _log_fixed(out, tag, log)
         if "SSHKM_ADDED" in out:
@@ -615,35 +653,35 @@ def do_deploy(store, ip, password, log):
             log(f"{tag} 警告：服务器家目录对组/其他用户可写，sshd 的 StrictModes 可能拒绝密钥登录（可在服务器执行 chmod 755 ~）")
     else:
         log(f"{tag} 未填写密码，只检测现有密钥能否登录…")
-    store.update(ip, deployed=True)
+    store.update(key, deployed=True)
     store.sync_config()
-    rc, out = ssh_key(store.get(ip), via_alias=True)
+    rc, out = ssh_key(store.get(key), via_alias=True)
     _log_fixed(out, tag, log)
     if rc == 0 and "SSHKM_OK" in out:
-        store.update(ip, status=ST_OK, message="免密登录已生效", checked_at=int(time.time()))
+        store.update(key, status=ST_OK, message="免密登录已生效", checked_at=int(time.time()))
         log(f"{tag} 验证通过：现在可以直接 ssh {h['alias']}")
         return
     err = ssh_failure(out, "key")
     if isinstance(err, HostKeyChanged):
         raise err
     if not password:
-        store.update(ip, deployed=False)
+        store.update(key, deployed=False)
         store.sync_config()
         raise KmError(f"密钥登录不可用，请填写密码后再部署（{err}）", err.raw)
     raise KmError(f"公钥已写入但密钥登录验证失败：{err}", err.raw)
 
 
-def do_check(store, ip):
+def do_check(store, key):
     """返回 (是否正常, 说明, 原始输出摘要)。"""
-    h = store.get(ip)
+    h = store.get(key)
     rc, out = ssh_key(h, via_alias=h["deployed"])
     if rc == 0 and "SSHKM_OK" in out:
         return True, "免密登录正常", ""
     return False, classify(out, "key"), raw_tail(out)
 
 
-def do_remove(store, ip, password, log):
-    h = store.get(ip)
+def do_remove(store, key, password, log):
+    h = store.get(key)
     pub = ensure_key(log)
     if password:
         rc, out = ssh_password(h, remove_key_script(pub), password)
@@ -651,12 +689,12 @@ def do_remove(store, ip, password, log):
     else:
         rc, out = ssh_key(h, remove_key_script(pub))
         mode = "key"
-    _log_fixed(out, f"[{ip}]", log)
+    _log_fixed(out, f"[{key}]", log)
     if "SSHKM_REMOVED" not in out:
         raise ssh_failure(out, mode)
-    store.update(ip, deployed=False, status=ST_NONE, message="已从服务器移除公钥", checked_at=int(time.time()))
+    store.update(key, deployed=False, status=ST_NONE, message="已从服务器移除公钥", checked_at=int(time.time()))
     store.sync_config()
-    log(f"[{ip}] 已从服务器 authorized_keys 移除本机公钥，并删除本机 ssh 配置条目")
+    log(f"[{key}] 已从服务器 authorized_keys 移除本机公钥，并删除本机 ssh 配置条目")
 
 
 # ---------------------------------------------------------------------------
@@ -722,7 +760,7 @@ class App:
 
     def _build(self):
         pad = self.px(6)
-        form = ttk.LabelFrame(self.root, text="服务器信息（按 IP 保存；密码只用于本次推送公钥，不会保存）")
+        form = ttk.LabelFrame(self.root, text="服务器信息（同一 IP 可按不同端口分别保存；密码不会保存）")
         form.pack(fill="x", padx=pad, pady=(pad, 0))
         self.v_ip, self.v_port = tk.StringVar(), tk.StringVar(value="22")
         self.v_user, self.v_alias, self.v_pw = tk.StringVar(value="root"), tk.StringVar(), tk.StringVar()
@@ -805,12 +843,12 @@ class App:
         sel = set(self.tree.selection())
         self.tree.delete(*self.tree.get_children())
         for h in self.store.all():
-            ip = h["ip"]
-            status = ST_RUN if ip in self.running else h["status"]
+            key = host_key(h["ip"], h["port"])
+            status = ST_RUN if key in self.running else h["status"]
             tag = {ST_OK: "ok", ST_FAIL: "bad", ST_RUN: "run"}.get(status, "muted")
-            self.tree.insert("", "end", iid=ip, tags=(tag,), values=(
-                ip, h["port"], h["user"], h["alias"], status, fmt_time(h["checked_at"]),
-                "进行中…" if ip in self.running else h["message"]))
+            self.tree.insert("", "end", iid=key, tags=(tag,), values=(
+                h["ip"], h["port"], h["user"], h["alias"], status, fmt_time(h["checked_at"]),
+                "进行中…" if key in self.running else h["message"]))
         keep = [i for i in sel if self.tree.exists(i)]
         if keep:
             self.tree.selection_set(keep)
@@ -829,7 +867,8 @@ class App:
                 self.v_ip.set(h["ip"])
                 self.v_port.set(str(h["port"]))
                 self.v_user.set(h["user"])
-                self.v_alias.set("" if h["alias"] == h["ip"] else h["alias"])
+                auto = (h["ip"], default_alias(h["ip"], h["port"], [{"ip": h["ip"]}]))
+                self.v_alias.set("" if h["alias"] in auto else h["alias"])
 
     def clear_form(self):
         self.v_ip.set("")
@@ -872,23 +911,25 @@ class App:
         except OSError as e:
             messagebox.showerror("保存失败", str(e), parent=self.root)
             return None
+        key = host_key(h["ip"], h["port"])
         self.refresh()
-        self.tree.selection_set([h["ip"]])
-        self.tree.see(h["ip"])
+        self.tree.selection_set([key])
+        self.tree.see(key)
+        h["key"] = key
         return h
 
     # ---- 动作 ----
     def save_only(self):
         h = self._save_form()
         if h:
-            self.log(f"[{h['ip']}] 已保存（{h['user']}@{h['ip']}:{h['port']}，别名 {h['alias']}）")
+            self.log(f"[{h['key']}] 已保存（{h['user']}@{h['ip']}:{h['port']}，别名 {h['alias']}）")
 
     def save_and_deploy(self):
         if self.busy:
             return
         h = self._save_form()
         if h:
-            self._deploy([h["ip"]])
+            self._deploy([h["key"]])
 
     def deploy_selected(self):
         ips = self.selected()
@@ -930,7 +971,7 @@ class App:
             self._check(ips)
 
     def check_all(self):
-        ips = [h["ip"] for h in self.store.all()]
+        ips = self.store.keys()
         if ips:
             self._check(ips)
 
@@ -1155,7 +1196,7 @@ def selftest():
         rc, out = run([ssh, "-G", "-F", ssh_config_path(), "10.0.0.2"], timeout=15)
         check("ssh -G parses ip", rc == 0 and "port 2222" in out and "user ubuntu" in out)
 
-        # 4. Store：按 IP 保存、不含密码、别名冲突、改账号后重置部署状态
+        # 4. Store：按 IP + 端口保存、不含密码、别名冲突、改账号后重置部署状态
         st = Store(os.path.join(tmp, "hosts.json"))
         st.upsert("10.0.0.1", 22, "root", "web1")
         try:
@@ -1163,12 +1204,36 @@ def selftest():
             check("alias conflict", False)
         except KmError:
             check("alias conflict", True)
-        st.update("10.0.0.1", deployed=True, status=ST_OK)
+        st.update("10.0.0.1:22", deployed=True, status=ST_OK)
         st.upsert("10.0.0.1", 22, "ubuntu", "web1")
-        check("user change resets", st.get("10.0.0.1")["deployed"] is False)
+        check("user change resets", st.get("10.0.0.1:22")["deployed"] is False)
         with open(st.path, encoding="utf-8") as f:
             check("no password stored", "password" not in f.read().lower())
-        check("store reload", Store(st.path).get("10.0.0.1")["user"] == "ubuntu")
+        check("store reload", Store(st.path).get("10.0.0.1:22")["user"] == "ubuntu")
+
+        # 4b. 同一 IP 多端口：各自一条记录，别名自动区分，ssh config 里裸 IP 不再指向其中某一台
+        st.upsert("10.0.0.9", 2222, "admin", "")
+        st.upsert("10.0.0.9", 2224, "admin", "")
+        check("multi port kept", [h["port"] for h in st.all() if h["ip"] == "10.0.0.9"] == [2222, 2224])
+        check("multi port aliases", (st.get("10.0.0.9:2222")["alias"], st.get("10.0.0.9:2224")["alias"])
+              == ("10.0.0.9", "10.0.0.9-2224"))
+        st.upsert("10.0.0.9", 2224, "admin", "")
+        check("auto alias stable", st.get("10.0.0.9:2224")["alias"] == "10.0.0.9-2224")
+        try:
+            st.upsert("10.0.0.9", 2225, "admin", "10.0.0.9-2224")
+            check("multi port alias conflict", False)
+        except KmError:
+            check("multi port alias conflict", True)
+        mp = [{"ip": "10.0.0.9", "port": 2222, "user": "admin", "alias": "a2222"},
+              {"ip": "10.0.0.9", "port": 2224, "user": "admin", "alias": "a2224"}]
+        blk = render_block(mp)
+        check("multi port no bare ip", "Host a2222\n" in blk and "Host a2224\n" in blk and "10.0.0.9\n    HostName" not in blk)
+        legacy = os.path.join(tmp, "legacy.json")
+        with open(legacy, "w", encoding="utf-8") as f:
+            json.dump({"hosts": {"10.0.0.7": {"ip": "10.0.0.7", "port": 2222, "user": "admin", "alias": "10.0.0.7",
+                                              "deployed": True, "status": ST_OK}}}, f)
+        lg = Store(legacy)
+        check("legacy ip key migrates", lg.get("10.0.0.7:2222") is not None and lg.get("10.0.0.7:2222")["deployed"])
 
         # 5. askpass：用带口令的私钥驱动 Windows ssh-keygen 走 SSH_ASKPASS，验证密码传递链路
         enc = os.path.join(tmp, "enc_key")
