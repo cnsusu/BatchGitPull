@@ -1099,7 +1099,7 @@ class App(object):
         self.cb_profile.bind("<<ComboboxSelected>>", self.on_profile)
         ttk.Label(form, text="源目录：").grid(row=1, column=0, sticky="e", **pad)
         self.var_src = tk.StringVar()
-        ttk.Entry(form, textvariable=self.var_src).grid(row=1, column=1, sticky="we", **pad)
+        ttk.Label(form, textvariable=self.var_src, anchor="w").grid(row=1, column=1, sticky="we", **pad)
         ttk.Button(form, text="浏览…", command=self.browse_src).grid(row=1, column=2, **pad)
         ttk.Label(form, text="迁移到：").grid(row=2, column=0, sticky="e", **pad)
         self.var_dst = tk.StringVar()
