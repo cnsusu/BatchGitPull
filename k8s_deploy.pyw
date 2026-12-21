@@ -1810,7 +1810,7 @@ def run_gui(initial_dir=None):
             left.columnconfigure(0, weight=1)
             left.rowconfigure(1, weight=1, uniform="lists")
             left.rowconfigure(3, weight=1, uniform="lists")
-            ttk.Label(left, text="清单文件（点击勾选）", style="Section.TLabel").grid(row=0, sticky="w")
+            ttk.Label(left, text="清单文件", style="Section.TLabel").grid(row=0, sticky="w")
             f, self.file_tree = self._tree(left, [("#0", "", 48), ("file", "文件", 170), ("docs", "资源", 160)],
                                            show="tree headings", height=2)
             f.grid(row=1, sticky="nsew")
@@ -2702,7 +2702,7 @@ def run_gui(initial_dir=None):
             if k in c["binary"]:
                 messagebox.showinfo("提示", "二进制值不能在这里编辑。", parent=self.root)
                 return
-            res = KeyDialog(self, k, c["data"].get(k, ""), c["kind"] == "Secret").run()
+            res = KeyDialog(self, k, c["data"].get(k, "")).run()
             if res:
                 nk, nv = res
                 if k and nk != k and k in c["data"]:
@@ -2919,7 +2919,7 @@ def run_gui(initial_dir=None):
             self.v["token"].set("")
             saved = unseal(p["token"]) if p.get("token") else ""
             self.v["ak"].set(saved.partition(":")[0])
-            self.token_hint.configure(text="Secret Key 已加密保存（留空表示不修改）" if saved else "未保存密钥")
+            self.token_hint.configure(text="Secret Key 已加密保存" if saved else "未保存密钥")
             cid, cname = p.get("cluster_id", ""), p.get("cluster_name", "")
             self.v["cluster"].set(f"{cname} ({cid})" if cname and cname != cid else cid)
             self.insecure.set(bool(p.get("insecure")))
@@ -3314,12 +3314,12 @@ def run_gui(initial_dir=None):
             self.destroy()
 
     class KeyDialog(Dialog):
-        def __init__(self, app, key, value, secret):
+        def __init__(self, app, key, value):
             super().__init__(app, "添加/修改键")
             ttk.Label(self.body, text="键").pack(anchor="w")
             self.k = tk.StringVar(value=key)
             ttk.Entry(self.body, textvariable=self.k, width=60).pack(fill="x")
-            ttk.Label(self.body, text="值" + ("（Secret：只发送到集群，不保存在本机）" if secret else "")).pack(anchor="w", pady=(app.px(6), 0))
+            ttk.Label(self.body, text="值").pack(anchor="w", pady=(app.px(6), 0))
             self.txt = tk.Text(self.body, width=80, height=8, font=("Consolas", 10))
             self.txt.insert("1.0", value)
             self.txt.pack(fill="both", expand=True)
