@@ -722,7 +722,7 @@ def profile_problems(src, errors, warnings):
     for p in list_profiles():
         if is_within(p["path"], src):  # src 就是或包含某个用户目录
             if norm(p["path"]) == me:
-                errors.append("「%s」是当前登录用户自己的目录，无法在登录状态下迁移。请用另一个管理员账户登录后再运行本工具（见「操作说明」）。" % p["path"])
+                errors.append("「%s」是当前登录用户自己的目录，无法在登录状态下迁移。请用另一个管理员账户登录后再运行本工具。" % p["path"])
             elif p["loaded"]:
                 errors.append("用户「%s」仍处于登录状态（或其配置文件被加载）。请先注销该用户；若已注销仍提示，重启电脑后直接登录操作账户再试。" % p["name"])
         elif is_within(src, p["path"]) and p["loaded"]:
@@ -1031,27 +1031,6 @@ def job_recover(rec, ctx):
 
 # ---------------------------------------------------------------- 界面
 
-HELP_TEXT = """为什么用「复制 + 目录联接」：
-· 原路径 C:\\Users\\用户名 保持不变（变成指向新位置的联接），程序、注册表、快捷方式里写死的路径都继续有效；
-· 只改注册表 ProfileImagePath 的做法会让大量写死 C:\\Users\\… 的程序配置失效，不推荐；
-· 只迁移「文档/桌面/下载」等库文件夹（属性→位置）最安全，但 AppData 这类最占空间的目录挪不走。
-
-迁移整个用户目录的正确步骤：
-1. 被迁移的用户不能处于登录状态。先准备另一个管理员账户：
-   设置 → 账户 → 其他用户 → 添加账户（创建本地账户），再把它改为「管理员」。
-2. 注销（不是锁屏）要迁移的用户，最好重启电脑，然后只登录这个操作账户。
-3. 运行本工具，选择要迁移的用户目录和目标位置（默认 D:\\Users\\用户名），点「检查」，再点「开始迁移」。
-4. 完成后注销操作账户，登录被迁移的用户，确认桌面、文件、软件都正常。
-5. 再用操作账户运行本工具，选中记录点「删除旧备份」，C 盘空间才真正释放。
-
-注意：
-· 迁移前先关闭/暂停 OneDrive，或把 OneDrive 文件夹单独迁到其他盘；
-· 目标盘必须是本机固定 NTFS 硬盘；启用 BitLocker 的数据盘需开启自动解锁；
-· Windows 大版本升级前建议确认 D 盘数据有备份；需要时可用「还原到原位置」搬回；
-· 也可以只迁移某个大文件夹（如 AppData\\Local 下某软件的缓存目录），原理相同，迁移前关掉该软件。
-· 迁移记录和日志保存在 %ProgramData%\\DirMigrate。"""
-
-
 def auto_scroll(sb, widget, **pack_opts):
     """纵向滚动条只在内容超出时显示；返回给 widget 的 yscrollcommand。"""
     if "after" not in pack_opts:
@@ -1088,7 +1067,6 @@ class App(object):
         else:
             ttk.Label(top, text="✘ 未以管理员身份运行，无法迁移", foreground="#c62828").pack(side="left")
             ttk.Button(top, text="以管理员身份重新运行", command=self.relaunch_admin).pack(side="left", padx=8)
-        ttk.Button(top, text="操作说明", command=self.show_help).pack(side="right")
 
         form = ttk.LabelFrame(root, text="迁移设置")
         form.pack(fill="x", **outer)
@@ -1235,18 +1213,6 @@ class App(object):
         r = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, '"%s"' % os.path.abspath(__file__), None, 1)
         if r > 32:
             self.root.destroy()
-
-    def show_help(self):
-        tk = self.tk
-        w = tk.Toplevel(self.root)
-        w.title("操作说明")
-        w.geometry(f"{min(self.px(920), self.root.winfo_width())}x{min(self.px(720), self.root.winfo_height())}")
-        t = tk.Text(w, wrap="word", spacing3=self.px(4))
-        scroll = self.ttk.Scrollbar(w, command=t.yview)
-        t.configure(yscrollcommand=auto_scroll(scroll, t, side="right", fill="y"))
-        t.insert("1.0", HELP_TEXT)
-        t.configure(state="disabled")
-        t.pack(fill="both", expand=True, padx=8, pady=8)
 
     def load_profiles(self):
         self.profiles = list_profiles()
