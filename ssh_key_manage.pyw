@@ -914,7 +914,7 @@ class App:
     def selected(self, need=True):
         ips = list(self.tree.selection())
         if need and not ips:
-            messagebox.showinfo("提示", "请先在列表中选中服务器（可按住 Ctrl/Shift 多选）", parent=self.root)
+            messagebox.showinfo("提示", "请先在列表中选中服务器", parent=self.root)
         return ips
 
     def _on_select(self, _e=None):
@@ -1055,8 +1055,7 @@ class App:
         if not ips:
             return
         if not messagebox.askyesno("确认", f"将从 {len(ips)} 台服务器的 authorized_keys 中删除本机公钥，"
-                                         "并删除本机 ssh 配置条目。之后再登录需要密码。\n\n"
-                                         "（密码框有内容则用密码登录执行，否则用现有密钥）\n继续？", parent=self.root):
+                                         "并删除本机 ssh 配置条目。之后再登录需要密码。\n继续？", parent=self.root):
             return
         password = self.v_pw.get()
         self.v_pw.set("")
@@ -1077,7 +1076,7 @@ class App:
         if not ips:
             return
         if not messagebox.askyesno("确认", f"删除 {len(ips)} 条记录及其本机 ssh 配置条目？\n"
-                                         "不会改动服务器；如需同时撤销服务器上的公钥，请先点「从服务器移除公钥」。",
+                                         "不会改动服务器。",
                                    parent=self.root):
             return
         for ip in ips:
@@ -1092,8 +1091,7 @@ class App:
         ips = self.selected()
         if not ips:
             return
-        if not messagebox.askyesno("确认", "清除本机 known_hosts 中这些服务器的旧指纹？\n"
-                                         "仅在确认服务器是重装/换机导致指纹变化时使用；若无法解释指纹变化，可能存在中间人攻击。",
+        if not messagebox.askyesno("确认", "清除本机 known_hosts 中这些服务器的旧指纹？",
                                    parent=self.root):
             return
         for ip in ips:
@@ -1162,9 +1160,6 @@ class App:
         ok = messagebox.askyesno(
             "服务器主机指纹已变化",
             f"以下服务器的主机指纹与本机 known_hosts 记录不一致：\n\n{lines}\n\n"
-            "常见原因：服务器重装了系统，或者换了机器。\n"
-            "如果解释不了为什么会变，可能有人在中间截获连接，请选「否」。\n"
-            "（可以在云服务商控制台/VNC 里执行 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 核对指纹）\n\n"
             "确认是自己的服务器，清除旧指纹并重试吗？",
             icon="warning", parent=self.root)
         if not ok:
