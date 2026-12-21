@@ -3690,7 +3690,7 @@ class CommitDialog:
 
         hdr = ttk.Frame(frm)
         hdr.pack(fill="x", pady=(8, 2))
-        ttk.Label(hdr, text="提交文件（新文件默认不勾选，已暂存文件一定会提交）").pack(side="left")
+        ttk.Label(hdr, text="提交文件").pack(side="left")
         ttk.Button(hdr, text="全不选", command=lambda: self._set_all(False)).pack(side="right")
         ttk.Button(hdr, text="全选", command=lambda: self._set_all(True)).pack(side="right", padx=4)
 

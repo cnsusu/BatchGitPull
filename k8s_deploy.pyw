@@ -1821,8 +1821,6 @@ def run_gui(initial_dir=None):
 
             right = ttk.Frame(hp)
             hp.add(right, weight=3)
-            ttk.Label(right, text="双击修改参数     蓝色 · 已改动     红色 · 必填     黄色底 · 与线上不同",
-                      style="Hint.TLabel").pack(anchor="w", pady=(0, 4))
             bar = ttk.Frame(right)
             bar.pack(fill="x")
             for text, cmd in (("预览 YAML", self.preview_yaml), ("恢复清单值", self.reset_selected),
@@ -2573,8 +2571,6 @@ def run_gui(initial_dir=None):
                 ttk.Button(kb, text=text, command=cmd).pack(side="left", padx=(0, p))
             ttk.Button(kb, text="保存到集群", style="Primary.TButton", command=self.cfg_save).pack(side="right")
             ttk.Button(kb, text="放弃修改", command=self.cfg_load).pack(side="right", padx=p)
-            ttk.Label(right, style="Hint.TLabel", wraplength=self.px(450), justify="left",
-                      text="Secret 的值只发送到集群，不会保存在本机。修改后引用它的 Pod 需要滚动重启才生效（保存时会询问）。").pack(side="bottom", anchor="w", pady=(p, 0))
             f.pack(fill="both", expand=True, pady=(2, 0))
 
         def manifest_refs(self):
@@ -2889,19 +2885,11 @@ def run_gui(initial_dir=None):
             self.cl_cb.grid(row=row, column=1, sticky="we", pady=px(3))
             ttk.Button(form, text="获取集群列表", command=self.fetch_clusters).grid(row=row, column=2, padx=(px(4), 0))
             row += 1
-            ttk.Checkbutton(form, text="跳过证书校验（Rancher 使用自签名证书时勾选）", variable=self.insecure).grid(
+            ttk.Checkbutton(form, text="跳过证书校验", variable=self.insecure).grid(
                 row=row, column=1, columnspan=2, sticky="w")
             row += 1
-            ttk.Checkbutton(form, text="生产环境（部署前需输入命名空间确认，界面红色提示）", variable=self.prod).grid(
+            ttk.Checkbutton(form, text="生产环境", variable=self.prod).grid(
                 row=row, column=1, columnspan=2, sticky="w")
-            row += 1
-            ttk.Label(form, style="Hint.TLabel", justify="left", wraplength=px(640), text=(
-                "API 密钥获取：Rancher 右上角头像 →「账户 & API 密钥」→「创建 API 密钥」，作用域选「无范围」（选了某个集群的密钥不能「获取集群列表」，需手填集群 ID）。"
-                "创建后把页面上的「Access Key」「Secret Key」分别填到上面两栏；"
-                "也可以把「持有者令牌」整串（token-xxxxx:yyyy…）直接粘到 Access Key 栏，会自动拆分。"
-                "密钥用 Windows 账户加密保存在本机，不会以明文落盘。\n"
-                "Rancher 地址填浏览器里打开 Rancher 的地址即可，如 https://192.168.1.211")).grid(
-                row=row, column=0, columnspan=3, sticky="w", pady=(px(8), 0))
             row += 1
             self.status = ttk.Label(form, text="")
             self.status.grid(row=row, column=0, columnspan=3, sticky="w", pady=(px(6), 0))
@@ -3229,7 +3217,7 @@ def run_gui(initial_dir=None):
             self.projects = projects
             self.var = tk.StringVar()
             if projects:
-                ttk.Label(self.body, text="归属 Rancher 项目（不选则不属于任何项目，在 Rancher 项目视图中看不到）：").pack(anchor="w", pady=(app.px(6), 0))
+                ttk.Label(self.body, text="归属 Rancher 项目：").pack(anchor="w", pady=(app.px(6), 0))
                 vals = ["（不指定）"] + [f"{n} ({i})" for i, n in projects]
                 cb = ttk.Combobox(self.body, textvariable=self.var, values=vals, state="readonly", width=50)
                 cb.pack(fill="x")
@@ -3319,7 +3307,6 @@ def run_gui(initial_dir=None):
                     ttk.Entry(g, textvariable=v, width=80).grid(row=r, column=1, sticky="we", pady=app.px(2))
                     self.rows.append((lst, i, c.get("image", ""), v))
                     r += 1
-            ttk.Label(self.body, text="同一个镜像仓库的容器（如初始化容器和主容器）通常要一起改。", style="Hint.TLabel").pack(anchor="w", pady=(app.px(4), 0))
             self.buttons(("确定", self.ok), ("取消", self.destroy))
 
         def ok(self):
@@ -3356,7 +3343,6 @@ def run_gui(initial_dir=None):
             for i, label in enumerate(("Secret 名称", "仓库地址（如 harbor.example.com）", "用户名", "密码")):
                 ttk.Label(g, text=label).grid(row=i, column=0, sticky="w", pady=app.px(3), padx=(0, app.px(6)))
                 ttk.Entry(g, textvariable=self.v[i], width=44, show="•" if i == 3 else "").grid(row=i, column=1, sticky="we")
-            ttk.Label(self.body, text="密码只发送到集群，不保存在本机。", style="Hint.TLabel").pack(anchor="w", pady=(app.px(6), 0))
             self.buttons(("保存到集群", self.ok), ("取消", self.destroy))
 
         def ok(self):
