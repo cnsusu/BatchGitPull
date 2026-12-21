@@ -1066,7 +1066,7 @@ class App(object):
             ttk.Label(top, text="✔ 已以管理员身份运行", foreground="#2e7d32").pack(side="left")
         else:
             ttk.Label(top, text="✘ 未以管理员身份运行，无法迁移", foreground="#c62828").pack(side="left")
-            ttk.Button(top, text="以管理员身份重新运行", command=self.relaunch_admin).pack(side="left", padx=8)
+            ttk.Button(top, text="以管理员身份重新运行", command=self.relaunch_admin).pack(side="left", padx=self.px(8))
 
         form = ttk.LabelFrame(root, text="迁移设置")
         form.pack(fill="x", **outer)
@@ -1086,11 +1086,11 @@ class App(object):
         btns = ttk.Frame(form)
         btns.grid(row=3, column=0, columnspan=3, sticky="ew", **pad)
         self.btn_check = ttk.Button(btns, text="检查", command=self.on_check)
-        self.btn_check.pack(side="left", padx=4)
+        self.btn_check.pack(side="left")
         self.btn_go = ttk.Button(btns, text="开始迁移", style="Primary.TButton", command=self.on_migrate)
-        self.btn_go.pack(side="left", padx=4)
+        self.btn_go.pack(side="left", padx=(self.px(8), 0))
         self.btn_stop = ttk.Button(btns, text="停止", command=self.on_stop, state="disabled")
-        self.btn_stop.pack(side="left", padx=4)
+        self.btn_stop.pack(side="left", padx=(self.px(8), 0))
 
         if short:
             pf = ttk.Frame(btns)
@@ -1113,14 +1113,14 @@ class App(object):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=self.px(w), anchor="w")
         rb = ttk.Frame(rf)
-        rb.pack(side="bottom", fill="x", padx=4, pady=(6, 0))
+        rb.pack(side="bottom", fill="x", pady=(self.px(6), 0))
         self.btn_cleanup = ttk.Button(rb, text="删除旧备份 / 未完成副本", style="Danger.TButton", command=self.on_cleanup)
-        self.btn_cleanup.pack(side="left", padx=4)
+        self.btn_cleanup.pack(side="left")
         self.btn_restore = ttk.Button(rb, text="还原到原位置", command=self.on_restore)
-        self.btn_restore.pack(side="left", padx=4)
+        self.btn_restore.pack(side="left", padx=(self.px(8), 0))
         self.btn_recover = ttk.Button(rb, text="处理中断", command=self.on_recover)
-        self.btn_recover.pack(side="left", padx=4)
-        ttk.Button(rb, text="打开日志目录", command=lambda: os.startfile(home_dir())).pack(side="right", padx=4)
+        self.btn_recover.pack(side="left", padx=(self.px(8), 0))
+        ttk.Button(rb, text="打开日志目录", command=lambda: os.startfile(home_dir())).pack(side="right")
 
         scroll = ttk.Scrollbar(rf, command=self.tree.yview)
         self.tree.configure(yscrollcommand=auto_scroll(scroll, self.tree, side="right", fill="y"))
@@ -1161,12 +1161,16 @@ class App(object):
         root.configure(bg="#eff4f9")
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
             tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
+        tkfont.nametofont("TkFixedFont").configure(family="Consolas", size=10)
+        # 统一尺寸：按钮与输入框同高，列表行高跟随字体行距
+        pad_v = px(2 if compact else 4)
+        row_h = tkfont.nametofont("TkDefaultFont").metrics("linespace") + px(6 if compact else 10)
         bold = ("Microsoft YaHei UI", 10, "bold")
         style = ttk.Style(root)
         style.theme_use("clam")
         style.configure(".", background="#eff4f9", foreground=ink, font="TkDefaultFont",
                         bordercolor=line, lightcolor=line, darkcolor=line, focuscolor=accent)
-        style.configure("TButton", width=-4, padding=(px(9), px(4 if compact else 7)),
+        style.configure("TButton", width=-4, padding=(px(10), pad_v),
                         background="white", lightcolor="white", darkcolor="white")
         style.configure("Primary.TButton", font=bold, foreground="white", background=accent,
                         bordercolor=accent, lightcolor=accent, darkcolor=accent, focuscolor="white")
@@ -1177,17 +1181,22 @@ class App(object):
             style.map(name, background=colors, lightcolor=colors, darkcolor=colors,
                       foreground=[("disabled", "#8393a8")])
         for name in ("TEntry", "TCombobox", "TSpinbox"):
-            style.configure(name, padding=px(4 if compact else 6), fieldbackground="white")
+            style.configure(name, padding=(px(6), pad_v + 1), fieldbackground="white")
             style.map(name, bordercolor=[("focus", accent)], fieldbackground=[
                 ("disabled", "#e6ecf3"), ("readonly", "white")])
         style.configure("TLabelframe", padding=px(5 if compact else 10))
         style.configure("TLabelframe.Label", font=bold)
         style.configure("Section.TLabel", font=bold, padding=(0, px(3)))
         style.configure("Hint.TLabel", foreground=muted)
-        style.configure("Treeview", rowheight=px(30 if compact else 37), background="white",
-                        fieldbackground="white", font=("Microsoft YaHei UI", 10 if compact else 11))
+        for name in ("TCheckbutton", "TRadiobutton"):
+            style.configure(name, indicatorsize=px(15), indicatormargin=(0, 0, px(6), 0),
+                            indicatorbackground="white")
+            style.map(name, indicatorbackground=[("disabled", "#e6ecf3"), ("selected", accent)],
+                      indicatorforeground=[("selected", "white")])
+        style.configure("Treeview", rowheight=row_h, background="white",
+                        fieldbackground="white", font="TkDefaultFont")
         style.configure("Treeview.Heading", background="#dfe9f5", font=bold, relief="flat",
-                        padding=(px(3), px(4 if compact else 8)))
+                        padding=(px(6), pad_v + px(1)))
         style.map("Treeview", background=[("selected", "#cce3ff")],
                   foreground=[("selected", "#103e75")])
         style.configure("Horizontal.TProgressbar", troughcolor="#dce6f2", background=accent,

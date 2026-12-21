@@ -1636,12 +1636,16 @@ def run_gui(initial_dir=None):
             root.configure(bg="#eff4f9")
             for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
                 tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
+            tkfont.nametofont("TkFixedFont").configure(family="Consolas", size=10)
+            # 统一尺寸：按钮与输入框同高，列表行高跟随字体行距
+            pad_v = px(2 if compact else 4)
+            row_h = tkfont.nametofont("TkDefaultFont").metrics("linespace") + px(6 if compact else 10)
             bold = ("Microsoft YaHei UI", 10, "bold")
             style = ttk.Style(root)
             style.theme_use("clam")
             style.configure(".", background="#eff4f9", foreground=ink, font="TkDefaultFont",
                             bordercolor=line, lightcolor=line, darkcolor=line, focuscolor=accent)
-            style.configure("TButton", width=-4, padding=(px(9), px(4 if compact else 7)),
+            style.configure("TButton", width=-4, padding=(px(10), pad_v),
                             background="white", lightcolor="white", darkcolor="white")
             style.configure("Primary.TButton", font=bold, foreground="white", background=accent,
                             bordercolor=accent, lightcolor=accent, darkcolor=accent, focuscolor="white")
@@ -1652,17 +1656,22 @@ def run_gui(initial_dir=None):
                 style.map(name, background=colors, lightcolor=colors, darkcolor=colors,
                           foreground=[("disabled", "#8393a8")])
             for name in ("TEntry", "TCombobox", "TSpinbox"):
-                style.configure(name, padding=px(4 if compact else 6), fieldbackground="white")
+                style.configure(name, padding=(px(6), pad_v + 1), fieldbackground="white")
                 style.map(name, bordercolor=[("focus", accent)], fieldbackground=[
                     ("disabled", "#e6ecf3"), ("readonly", "white")])
             style.configure("TLabelframe", padding=px(5 if compact else 10))
             style.configure("TLabelframe.Label", font=bold)
             style.configure("Section.TLabel", font=bold, padding=(0, px(3)))
             style.configure("Hint.TLabel", foreground=muted)
-            style.configure("Treeview", rowheight=px(30 if compact else 37), background="white",
-                            fieldbackground="white", font=("Microsoft YaHei UI", 10 if compact else 11))
+            for name in ("TCheckbutton", "TRadiobutton"):
+                style.configure(name, indicatorsize=px(15), indicatormargin=(0, 0, px(6), 0),
+                                indicatorbackground="white")
+                style.map(name, indicatorbackground=[("disabled", "#e6ecf3"), ("selected", accent)],
+                          indicatorforeground=[("selected", "white")])
+            style.configure("Treeview", rowheight=row_h, background="white",
+                            fieldbackground="white", font="TkDefaultFont")
             style.configure("Treeview.Heading", background="#dfe9f5", font=bold, relief="flat",
-                            padding=(px(3), px(4 if compact else 8)))
+                            padding=(px(6), pad_v + px(1)))
             style.map("Treeview", background=[("selected", "#cce3ff")],
                       foreground=[("selected", "#103e75")])
             style.configure("Sash", sashthickness=px(8), gripcount=0)
@@ -1677,6 +1686,7 @@ def run_gui(initial_dir=None):
             style.configure("Prod.TLabel", foreground="#ba1933", font=bold)
             style.configure("TNotebook.Tab", font=bold, padding=(px(16), px(6)))
             style.map("TNotebook.Tab", background=[("selected", accent)],
+                      padding=[("selected", (px(16), px(6)))], expand=[("selected", (0, 0, 0, 0))],
                       foreground=[("selected", "white")])
 
         # ---------------------------------------------------- 线程/队列
@@ -1721,9 +1731,9 @@ def run_gui(initial_dir=None):
             ttk.Label(top, text="环境").pack(side="left")
             self.prof_var = tk.StringVar()
             self.prof_cb = ttk.Combobox(top, textvariable=self.prof_var, state="readonly", width=18)
-            self.prof_cb.pack(side="left", padx=(p, 2))
+            self.prof_cb.pack(side="left", padx=(p, 0))
             self.prof_cb.bind("<<ComboboxSelected>>", lambda e: self.select_profile(self.prof_var.get()))
-            ttk.Button(top, text="环境管理…", command=self.manage_profiles).pack(side="left", padx=2)
+            ttk.Button(top, text="环境管理…", command=self.manage_profiles).pack(side="left", padx=(self.px(8), 0))
             self.cluster_lbl = ttk.Label(top, text="未配置环境", style="Hint.TLabel")
             ttk.Button(top, text="刷新", command=self.refresh_namespaces).pack(side="right")
             self.ns_var = tk.StringVar()
@@ -1758,13 +1768,13 @@ def run_gui(initial_dir=None):
 
         def _logbox(self, parent, height=10):
             f = ttk.Frame(parent)
-            t = tk.Text(f, height=height, wrap="word", spacing3=self.px(3), font=("Consolas", 11), state="disabled")
+            t = tk.Text(f, height=height, wrap="word", spacing3=self.px(3), font="TkFixedFont", state="disabled")
             sb = ttk.Scrollbar(f, orient="vertical", command=t.yview)
             t.configure(yscrollcommand=auto_scroll(sb, t, side="right", fill="y"))
             t.pack(side="left", fill="both", expand=True)
             for tag, color in (("err", "#c00000"), ("ok", "#107010"), ("warn", "#b05a00"), ("info", "#1f4e9c"), ("dim", "#777777")):
                 t.tag_configure(tag, foreground=color)
-            t.tag_configure("head", foreground="#000000", font=("Consolas", 11, "bold"))
+            t.tag_configure("head", foreground="#000000", font=("Consolas", 10, "bold"))
             return f, t
 
         def _append(self, box, msg, tag=""):
@@ -1826,7 +1836,7 @@ def run_gui(initial_dir=None):
             for text, cmd in (("预览 YAML", self.preview_yaml), ("恢复清单值", self.reset_selected),
                               ("所选填入线上值", self.fill_live_selected), ("占位符全部填线上值", self.fill_live_placeholders),
                               ("读取线上值", self.fetch_live)):
-                ttk.Button(bar, text=text, command=cmd).pack(side="right", padx=1)
+                ttk.Button(bar, text=text, command=cmd).pack(side="right", padx=(self.px(8), 0))
             f, self.ptree = self._tree(right, [("#0", "参数", 260), ("val", "本次值", 170), ("file", "清单值", 160),
                                               ("live", "线上值", 160)], show="tree headings", height=4, select="extended")
             self.ptree.tag_configure("need", foreground="#c00000")
@@ -3081,7 +3091,7 @@ def run_gui(initial_dir=None):
                 ttk.Label(info, text="清单值：" + App._short(p.file_value)).pack(anchor="w")
             ttk.Label(info, text="线上值：" + (App._short(p.live) if p.live is not None else "（未读取或不存在）")).pack(anchor="w")
             if p.multiline:
-                self.txt = tk.Text(b, width=90, height=18, font=("Consolas", 10), undo=True)
+                self.txt = tk.Text(b, width=90, height=18, font="TkFixedFont", undo=True)
                 self.txt.insert("1.0", p.value)
                 self.txt.pack(fill="both", expand=True)
                 self.txt.focus_set()
@@ -3125,7 +3135,7 @@ def run_gui(initial_dir=None):
             self.editable = editable
             f = ttk.Frame(self.body)
             f.pack(fill="both", expand=True)
-            self.txt = tk.Text(f, width=110, height=min(36, max(16, int(app.root.winfo_height() / app.scale / 16) - 8)), font=("Consolas", 10), wrap="char", undo=True)
+            self.txt = tk.Text(f, width=110, height=min(36, max(16, int(app.root.winfo_height() / app.scale / 16) - 8)), font="TkFixedFont", wrap="char", undo=True)
             sb = ttk.Scrollbar(f, orient="vertical", command=self.txt.yview)
             self.txt.configure(yscrollcommand=auto_scroll(sb, self.txt, side="right", fill="y"))
             self.txt.pack(side="left", fill="both", expand=True)
@@ -3150,7 +3160,7 @@ def run_gui(initial_dir=None):
             f = ttk.Frame(self.body)
             f.pack(fill="both", expand=True)
             self.lb = tk.Listbox(f, width=90, height=14, activestyle="none", exportselection=False,
-                                 font=("Microsoft YaHei UI", 9))
+                                 font="TkDefaultFont")
             sb = ttk.Scrollbar(f, orient="vertical", command=self.lb.yview)
             self.lb.configure(yscrollcommand=auto_scroll(sb, self.lb, side="left", fill="y", after=self.lb))
             self.lb.pack(side="left", fill="both", expand=True)
@@ -3248,7 +3258,7 @@ def run_gui(initial_dir=None):
             else:
                 for r in d.rdocs:
                     lines.append(f"{'更新' if d.live.get(r.key) else '创建'}  {r.key}")
-            t = tk.Text(self.body, width=96, height=min(18, len(lines) + 1), font=("Consolas", 10))
+            t = tk.Text(self.body, width=96, height=min(18, len(lines) + 1), font="TkFixedFont")
             t.insert("1.0", "\n".join(lines))
             t.configure(state="disabled")
             t.pack(fill="both", expand=True, pady=px(6))
@@ -3320,7 +3330,7 @@ def run_gui(initial_dir=None):
             self.k = tk.StringVar(value=key)
             ttk.Entry(self.body, textvariable=self.k, width=60).pack(fill="x")
             ttk.Label(self.body, text="值").pack(anchor="w", pady=(app.px(6), 0))
-            self.txt = tk.Text(self.body, width=80, height=8, font=("Consolas", 10))
+            self.txt = tk.Text(self.body, width=80, height=8, font="TkFixedFont")
             self.txt.insert("1.0", value)
             self.txt.pack(fill="both", expand=True)
             self.buttons(("确定", self.ok), ("取消", self.destroy))
