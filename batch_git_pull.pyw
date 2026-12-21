@@ -66,6 +66,7 @@ except ImportError:  # 仅 CLI / 自测时允许没有 Tk
 # ---------------------------------------------------------------------------
 
 APP_NAME = "BatchGitPull"
+APP_TITLE = "批量仓库管理"         # 窗口标题显示名
 PULL_TIMEOUT = 120
 CLONE_TIMEOUT = 900
 FETCH_TIMEOUT = 60
@@ -2123,6 +2124,18 @@ def set_dpi_awareness():
         pass
 
 
+def auto_scroll(sb, widget, **pack_opts):
+    """纵向滚动条只在内容超出时显示；返回给 widget 的 yscrollcommand。"""
+    def set_(first, last):
+        sb.set(first, last)
+        need = float(first) > 0.0 or float(last) < 1.0
+        if need and not sb.winfo_ismapped():
+            sb.pack(before=widget, **pack_opts)
+        elif not need and sb.winfo_ismapped():
+            sb.pack_forget()
+    return set_
+
+
 STATUS_TAG = {
     ST_UPDATED: "ok", ST_FAIL: "bad", ST_TIMEOUT: "bad", ST_RUN: "run",
     ST_CANCEL: "muted", ST_IDLE: "muted", ST_PUSHED: "ok", ST_CONFLICT: "bad", ST_CLONED: "ok",
@@ -2133,7 +2146,7 @@ class App:
     def __init__(self, initial_dir=None):
         set_dpi_awareness()
         self.root = tk.Tk()
-        self.root.title(APP_NAME)
+        self.root.title(APP_TITLE)
         self.cfg = load_config()
         self.scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
         self.events = queue.Queue()
@@ -2245,15 +2258,6 @@ class App:
         root.option_add("*Text.padX", px(10))
         root.option_add("*Text.padY", px(7))
 
-        header = tk.Frame(root, bg="#142b49", padx=self.gap, pady=px(6 if compact else 13))
-        header.pack(fill="x")
-        tk.Label(header, text="Git", fg="white", bg=accent, font=("Segoe UI", 11, "bold"),
-                 padx=px(8), pady=px(3)).pack(side="left")
-        tk.Label(header, text="批量仓库管理", bg="#142b49", fg="white",
-                 font=("Microsoft YaHei UI", 15, "bold")).pack(side="left", padx=px(10))
-        tk.Label(header, text="勾选仓库进行拉取    /    双击项目打开目录", bg="#142b49", fg="#c1d6ef",
-                 font="TkDefaultFont").pack(side="right")
-
     def _build(self):
         root = self.root
         pad = self.gap
@@ -2262,9 +2266,8 @@ class App:
         top.pack(fill="x")
         ttk.Label(top, text="工作目录", style="Section.TLabel").pack(side="left")
         self.dir_var = tk.StringVar()
-        self.dir_box = ttk.Entry(top, textvariable=self.dir_var)
-        self.dir_box.pack(side="left", fill="x", expand=True, padx=4)
-        self.dir_box.bind("<Return>", lambda e: self.open_dir(self.dir_var.get()))
+        self.dir_box = ttk.Label(top, textvariable=self.dir_var, anchor="w")
+        self.dir_box.pack(side="left", fill="x", expand=True, padx=(8, 4))
         self.btn_rescan = ttk.Button(top, text="重新扫描", command=self.rescan)
         self.btn_rescan.pack(side="left", padx=2)
         self.btn_check = ttk.Button(top, text="检查状态", command=lambda: self.start_check(True))
@@ -2326,13 +2329,12 @@ class App:
         lf = ttk.Frame(left)
         lf.pack(fill="both", expand=True)
         self.dir_tree = ttk.Treeview(lf, columns=("where",), show="tree", selectmode="browse")
-        self.dir_tree.column("#0", width=self.px(170), stretch=True)
+        self.dir_tree.column("#0", width=self.px(170), minwidth=self.px(60), stretch=True)
         self.dir_tree.column("where", width=self.px(110), stretch=False, anchor="w")
         self.dir_tree.tag_configure("remote", foreground="#0969da")
         dvsb = ttk.Scrollbar(lf, orient="vertical", command=self.dir_tree.yview)
-        self.dir_tree.configure(yscrollcommand=dvsb.set)
+        self.dir_tree.configure(yscrollcommand=auto_scroll(dvsb, self.dir_tree, side="right", fill="y"))
         self.dir_tree.pack(side="left", fill="both", expand=True)
-        dvsb.pack(side="right", fill="y")
         self.dir_tree.bind("<<TreeviewSelect>>", self._on_dir_select)
         self.dir_tree.bind("<Delete>", lambda e: self.remove_dir())
         main.add(left, weight=0)
@@ -2371,10 +2373,7 @@ class App:
                              anchor="w" if c in left else "center")
         self.tree.heading("check", command=self.toggle_all_heading)
         vsb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
-        xs = ttk.Scrollbar(tf, orient="horizontal", command=self.tree.xview)
-        xs.pack(side="bottom", fill="x")
-        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=xs.set)
-        vsb.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=auto_scroll(vsb, self.tree, side="right", fill="y"))
         self.tree.pack(side="left", fill="both", expand=True)
         self.tree.tag_configure("ok", foreground="#1a7f37")
         self.tree.tag_configure("bad", foreground="#cf222e")
@@ -2392,13 +2391,10 @@ class App:
 
         df = ttk.Frame(paned)
         ttk.Label(df, text="执行详情", style="Section.TLabel").pack(anchor="w")
-        self.detail = tk.Text(df, height=6, wrap="none", spacing3=self.px(3), font=("Consolas", 11), undo=False)
+        self.detail = tk.Text(df, height=6, wrap="char", spacing3=self.px(3), font=("Consolas", 11), undo=False)
         dsb = ttk.Scrollbar(df, orient="vertical", command=self.detail.yview)
-        hsb = ttk.Scrollbar(df, orient="horizontal", command=self.detail.xview)
-        self.detail.configure(yscrollcommand=dsb.set, xscrollcommand=hsb.set)
-        hsb.pack(side="bottom", fill="x")
+        self.detail.configure(yscrollcommand=auto_scroll(dsb, self.detail, side="right", fill="y"))
         self.detail.pack(side="left", fill="both", expand=True)
-        dsb.pack(side="right", fill="y")
         self.detail.bind("<Key>", self._detail_key)
         for seq in ("<<Paste>>", "<<Cut>>", "<<Clear>>"):
             self.detail.bind(seq, lambda e: "break")
@@ -2418,7 +2414,7 @@ class App:
     def _update_controls(self):
         busy = self.running or self.scanning
         has_rows = bool(self.rows)
-        for w in [self.btn_browse, self.btn_server, self.btn_rescan, self.dir_box, self.ff_check,
+        for w in [self.btn_browse, self.btn_server, self.btn_rescan, self.ff_check,
                   self.jobs_box,
                   self.interval_box,
                   *self.sel_buttons]:
@@ -2527,8 +2523,8 @@ class App:
         self.scan_root = ""
         self.dir_var.set(loc)
         self._sync_dir_selection()
-        # 目录名放最前：任务栏会截断长标题，多开时靠它区分；同名目录再靠完整路径区分
-        self.root.title(f"{name} - {APP_NAME} - {loc}")
+        # 目录名放最前：任务栏会截断长标题，多开时靠它区分；完整路径在「工作目录」处显示
+        self.root.title(f"{name} - {APP_TITLE}")
         self.tree.delete(*self.tree.get_children())
         self.rows.clear()
         self.run_total = self.run_done = 0
@@ -2636,6 +2632,7 @@ class App:
     def _refresh_dir_list(self):
         self.dir_tree.delete(*self.dir_tree.get_children())
         self.dir_iids.clear()
+        self._fit_where_column()
         for i, loc in enumerate(self.cfg["dirs"]):
             iid = f"d{i}"
             name, where = dir_label(loc)
@@ -2643,6 +2640,17 @@ class App:
                                  tags=("remote",) if is_remote_location(loc) else ())
             self.dir_iids[iid] = loc
         self._sync_dir_selection()
+
+    def _fit_where_column(self):
+        """「位置」列按最长的 IP:端口 定宽，避免端口被遮挡。"""
+        texts = ["本机"] + [dir_label(loc)[1] for loc in self.cfg["dirs"]]
+        try:
+            f = tkfont.Font(root=self.root,
+                            font=ttk.Style(self.root).lookup("Treeview", "font") or "TkDefaultFont")
+            w = max(f.measure(t) for t in texts) + self.px(18)
+        except Exception:
+            w = self.px(9 * max(len(t) for t in texts) + 18)
+        self.dir_tree.column("where", width=w, minwidth=w, stretch=False)
 
     def _sync_dir_selection(self):
         """让目录列表的选中项与当前目录一致（不触发切换）。"""
@@ -2715,7 +2723,7 @@ class App:
         self.scan_root = ""
         self.after_scan = None
         self.dir_var.set("")
-        self.root.title(APP_NAME)
+        self.root.title(APP_TITLE)
         self.tree.delete(*self.tree.get_children())
         self.rows.clear()
         self.run_total = self.run_done = 0
@@ -3693,8 +3701,7 @@ class CommitDialog:
             self.tree.heading(c, text=text, anchor=anchor)
             self.tree.column(c, width=px(w), anchor=anchor, stretch=(c == "path"))
         vsb = ttk.Scrollbar(lf, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vsb.set)
-        vsb.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=auto_scroll(vsb, self.tree, side="right", fill="y"))
         self.tree.pack(side="left", fill="both", expand=True)
         self.tree.tag_configure("muted", foreground="#808080")
         self.tree.tag_configure("bad", foreground="#cf222e")
