@@ -837,8 +837,6 @@ class App:
         self.b_save = ttk.Button(btns, text="仅保存", command=self.save_only)
         self.b_save.pack(side="left", padx=(pad, 0))
         ttk.Button(btns, text="清空表单", command=self.clear_form).pack(side="left", padx=(pad, 0))
-        ttk.Label(btns, text="别名留空时使用 IP。密码相同的服务器可多选后批量部署。",
-                  foreground="#666").pack(side="left", padx=(pad * 2, 0))
 
         bar = ttk.Frame(self.root)
         bar.pack(fill="x", padx=pad, pady=(pad, 0))
