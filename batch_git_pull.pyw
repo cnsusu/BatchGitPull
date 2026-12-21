@@ -3540,10 +3540,6 @@ class ServerDialog:
             e.grid(row=i, column=1, sticky="we", pady=3)
             self.vars[key] = v
             entries[key] = e
-        ttk.Label(frm, foreground="#808080", justify="left",
-                  text="密码只在首次连接时用于把本机公钥写入服务器（之后免密登录），不会保存。\n"
-                       "已配置免密的服务器可不填密码。目录以 / 开头，或用 ~ 表示家目录。"
-                  ).grid(row=len(rows), column=0, columnspan=2, sticky="w", pady=(6, 0))
         self.note_var = tk.StringVar(value=note)
         ttk.Label(frm, textvariable=self.note_var, foreground="#cf222e", wraplength=px(420),
                   justify="left").grid(row=len(rows) + 1, column=0, columnspan=2, sticky="w", pady=(6, 0))
@@ -3593,7 +3589,7 @@ class CloneDialog:
         frm.pack(fill="both", expand=True)
         self.vars = {}
         entries = {}
-        for i, (key, label) in enumerate((("url", "Git 地址："), ("branch", "分支："),
+        for i, (key, label) in enumerate((("url", "Git 地址："), ("branch", "分支(可空)："),
                                           ("name", "目录名："))):
             ttk.Label(frm, text=label).grid(row=i, column=0, sticky="e", pady=3)
             v = tk.StringVar()
@@ -3601,16 +3597,14 @@ class CloneDialog:
             e.grid(row=i, column=1, sticky="we", pady=3)
             self.vars[key] = v
             entries[key] = e
-        ttk.Label(frm, text="留空 = 默认分支", foreground="#808080").grid(
-            row=1, column=2, sticky="w", padx=(6, 0))
         self.target_var = tk.StringVar()
         ttk.Label(frm, textvariable=self.target_var, foreground="#808080").grid(
-            row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+            row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
         self.note_var = tk.StringVar()
         ttk.Label(frm, textvariable=self.note_var, foreground="#cf222e", wraplength=px(480),
-                  justify="left").grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+                  justify="left").grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
         btns = ttk.Frame(frm)
-        btns.grid(row=5, column=0, columnspan=3, sticky="e", pady=(10, 0))
+        btns.grid(row=5, column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(btns, text="克隆", command=self.ok).pack(side="left", padx=6)
         ttk.Button(btns, text="取消", command=self.cancel).pack(side="left")
 
@@ -3669,8 +3663,7 @@ class CommitDialog:
         frm.pack(fill="both", expand=True)
 
         up = sync.upstream if sync is not None else ""
-        ttk.Label(frm, text=f"分支：{repo.branch}" + (f"  →  {up}" if up else "") +
-                  "　　提交后会先拉取并合并远端，再推送").pack(anchor="w")
+        ttk.Label(frm, text=f"分支：{repo.branch}" + (f"  →  {up}" if up else "")).pack(anchor="w")
         if cs.merging:
             ttk.Label(frm, foreground="#8250df",
                       text="仓库处于合并中：本次提交将完成合并（冲突需已全部解决）").pack(anchor="w", pady=(4, 0))
