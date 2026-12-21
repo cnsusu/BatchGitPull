@@ -2126,12 +2126,14 @@ def set_dpi_awareness():
 
 def auto_scroll(sb, widget, **pack_opts):
     """纵向滚动条只在内容超出时显示；返回给 widget 的 yscrollcommand。"""
+    if "after" not in pack_opts:
+        pack_opts["before"] = widget
     def set_(first, last):
         sb.set(first, last)
         need = float(first) > 0.0 or float(last) < 1.0
-        if need and not sb.winfo_ismapped():
-            sb.pack(before=widget, **pack_opts)
-        elif not need and sb.winfo_ismapped():
+        if need and not sb.winfo_manager():
+            sb.pack(**pack_opts)
+        elif not need and sb.winfo_manager():
             sb.pack_forget()
     return set_
 

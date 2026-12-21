@@ -1052,6 +1052,20 @@ HELP_TEXT = """为什么用「复制 + 目录联接」：
 · 迁移记录和日志保存在 %ProgramData%\\DirMigrate。"""
 
 
+def auto_scroll(sb, widget, **pack_opts):
+    """纵向滚动条只在内容超出时显示；返回给 widget 的 yscrollcommand。"""
+    if "after" not in pack_opts:
+        pack_opts["before"] = widget
+    def set_(first, last):
+        sb.set(first, last)
+        need = float(first) > 0.0 or float(last) < 1.0
+        if need and not sb.winfo_manager():
+            sb.pack(**pack_opts)
+        elif not need and sb.winfo_manager():
+            sb.pack_forget()
+    return set_
+
+
 class App(object):
     def __init__(self, root):
         import tkinter as tk
@@ -1131,15 +1145,13 @@ class App(object):
         ttk.Button(rb, text="打开日志目录", command=lambda: os.startfile(home_dir())).pack(side="right", padx=4)
 
         scroll = ttk.Scrollbar(rf, command=self.tree.yview)
-        scroll.pack(side="right", fill="y")
-        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.configure(yscrollcommand=auto_scroll(scroll, self.tree, side="right", fill="y"))
         self.tree.pack(fill="both", expand=True)
         lf = ttk.LabelFrame(panes, text="操作日志")
         panes.add(lf, weight=2)
         self.txt = tk.Text(lf, height=3, wrap="word", spacing3=self.px(3))
         sb = ttk.Scrollbar(lf, command=self.txt.yview)
-        self.txt.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
+        self.txt.configure(yscrollcommand=auto_scroll(sb, self.txt, side="right", fill="y"))
         self.txt.pack(fill="both", expand=True)
 
         self.action_buttons = [self.btn_check, self.btn_go, self.btn_cleanup, self.btn_restore, self.btn_recover]
@@ -1231,8 +1243,7 @@ class App(object):
         w.geometry(f"{min(self.px(920), self.root.winfo_width())}x{min(self.px(720), self.root.winfo_height())}")
         t = tk.Text(w, wrap="word", spacing3=self.px(4))
         scroll = self.ttk.Scrollbar(w, command=t.yview)
-        scroll.pack(side="right", fill="y")
-        t.configure(yscrollcommand=scroll.set)
+        t.configure(yscrollcommand=auto_scroll(scroll, t, side="right", fill="y"))
         t.insert("1.0", HELP_TEXT)
         t.configure(state="disabled")
         t.pack(fill="both", expand=True, padx=8, pady=8)

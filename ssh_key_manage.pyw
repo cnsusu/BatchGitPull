@@ -718,6 +718,20 @@ def fmt_time(ts):
     return time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else ""
 
 
+def auto_scroll(sb, widget, **pack_opts):
+    """纵向滚动条只在内容超出时显示；返回给 widget 的 yscrollcommand。"""
+    if "after" not in pack_opts:
+        pack_opts["before"] = widget
+    def set_(first, last):
+        sb.set(first, last)
+        need = float(first) > 0.0 or float(last) < 1.0
+        if need and not sb.winfo_manager():
+            sb.pack(**pack_opts)
+        elif not need and sb.winfo_manager():
+            sb.pack_forget()
+    return set_
+
+
 class App:
     COLS = (("ip", "IP", 140), ("port", "端口", 60), ("user", "用户", 90), ("alias", "别名（ssh 名称）", 150),
             ("status", "状态", 80), ("checked", "最后检测", 130), ("message", "说明", 360))
@@ -853,8 +867,7 @@ class App:
             self.tree.heading(key, text=title)
             self.tree.column(key, width=self.px(width), stretch=(key == "message"), anchor="w")
         sb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=auto_scroll(sb, self.tree, side="right", fill="y"))
         self.tree.pack(side="left", fill="both", expand=True)
         self.tree.tag_configure("ok", foreground="#1a7f37")
         self.tree.tag_configure("bad", foreground="#cf222e")
@@ -867,9 +880,8 @@ class App:
         lf = ttk.LabelFrame(mid, text="日志")
         self.log_text = tk.Text(lf, height=4, wrap="word", spacing3=self.px(3), font=("Consolas", 11), state="disabled")
         lsb = ttk.Scrollbar(lf, orient="vertical", command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=lsb.set)
+        self.log_text.configure(yscrollcommand=auto_scroll(lsb, self.log_text, side="right", fill="y"))
         self.log_text.pack(side="left", fill="both", expand=True)
-        lsb.pack(side="right", fill="y")
         mid.add(lf, weight=1)
 
 

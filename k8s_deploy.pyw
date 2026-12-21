@@ -1540,6 +1540,20 @@ def set_dpi_awareness():
         pass
 
 
+def auto_scroll(sb, widget, **pack_opts):
+    """纵向滚动条只在内容超出时显示；返回给 widget 的 yscrollcommand。"""
+    if "after" not in pack_opts:
+        pack_opts["before"] = widget
+    def set_(first, last):
+        sb.set(first, last)
+        need = float(first) > 0.0 or float(last) < 1.0
+        if need and not sb.winfo_manager():
+            sb.pack(**pack_opts)
+        elif not need and sb.winfo_manager():
+            sb.pack_forget()
+    return set_
+
+
 def run_gui(initial_dir=None):
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox, simpledialog
@@ -1738,8 +1752,7 @@ def run_gui(initial_dir=None):
                     t.heading(cid, text=text)
                     t.column(cid, width=self.px(w), stretch=w > 150)
             sb = ttk.Scrollbar(f, orient="vertical", command=t.yview)
-            t.configure(yscrollcommand=sb.set)
-            sb.pack(side="right", fill="y")
+            t.configure(yscrollcommand=auto_scroll(sb, t, side="right", fill="y"))
             t.pack(side="left", fill="both", expand=True)
             return f, t
 
@@ -1747,9 +1760,8 @@ def run_gui(initial_dir=None):
             f = ttk.Frame(parent)
             t = tk.Text(f, height=height, wrap="word", spacing3=self.px(3), font=("Consolas", 11), state="disabled")
             sb = ttk.Scrollbar(f, orient="vertical", command=t.yview)
-            t.configure(yscrollcommand=sb.set)
+            t.configure(yscrollcommand=auto_scroll(sb, t, side="right", fill="y"))
             t.pack(side="left", fill="both", expand=True)
-            sb.pack(side="right", fill="y")
             for tag, color in (("err", "#c00000"), ("ok", "#107010"), ("warn", "#b05a00"), ("info", "#1f4e9c"), ("dim", "#777777")):
                 t.tag_configure(tag, foreground=color)
             t.tag_configure("head", foreground="#000000", font=("Consolas", 11, "bold"))
@@ -3127,9 +3139,8 @@ def run_gui(initial_dir=None):
             f.pack(fill="both", expand=True)
             self.txt = tk.Text(f, width=110, height=min(36, max(16, int(app.root.winfo_height() / app.scale / 16) - 8)), font=("Consolas", 10), wrap="char", undo=True)
             sb = ttk.Scrollbar(f, orient="vertical", command=self.txt.yview)
-            self.txt.configure(yscrollcommand=sb.set)
+            self.txt.configure(yscrollcommand=auto_scroll(sb, self.txt, side="right", fill="y"))
             self.txt.pack(side="left", fill="both", expand=True)
-            sb.pack(side="right", fill="y")
             self.txt.insert("1.0", text)
             if not editable:
                 self.txt.configure(state="disabled")
@@ -3153,9 +3164,8 @@ def run_gui(initial_dir=None):
             self.lb = tk.Listbox(f, width=90, height=14, activestyle="none", exportselection=False,
                                  font=("Microsoft YaHei UI", 9))
             sb = ttk.Scrollbar(f, orient="vertical", command=self.lb.yview)
-            self.lb.configure(yscrollcommand=sb.set)
+            self.lb.configure(yscrollcommand=auto_scroll(sb, self.lb, side="left", fill="y", after=self.lb))
             self.lb.pack(side="left", fill="both", expand=True)
-            sb.pack(side="left", fill="y")
             side = ttk.Frame(f)
             side.pack(side="left", fill="y", padx=(app.px(8), 0))
             ttk.Button(side, text="添加…", command=self.add).pack(fill="x")
