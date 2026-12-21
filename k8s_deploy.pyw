@@ -1660,14 +1660,6 @@ def run_gui(initial_dir=None):
             root.option_add("*Text.padX", px(10))
             root.option_add("*Text.padY", px(7))
 
-            header = tk.Frame(root, bg="#142b49", padx=self.gap, pady=px(6 if compact else 13))
-            header.pack(fill="x")
-            tk.Label(header, text="K8s", fg="white", bg=accent, font=("Segoe UI", 11, "bold"),
-                     padx=px(8), pady=px(3)).pack(side="left")
-            tk.Label(header, text="集群部署", bg="#142b49", fg="white",
-                     font=("Microsoft YaHei UI", 15, "bold")).pack(side="left", padx=px(10))
-            tk.Label(header, text="Rancher    /    Kubernetes", bg="#142b49", fg="#c1d6ef",
-                     font="TkDefaultFont").pack(side="right")
             style.configure("Prod.TLabel", foreground="#ba1933", font=bold)
             style.configure("TNotebook.Tab", font=bold, padding=(px(16), px(6)))
             style.map("TNotebook.Tab", background=[("selected", accent)],

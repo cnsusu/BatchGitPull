@@ -799,15 +799,6 @@ class App:
         root.option_add("*Text.padX", px(10))
         root.option_add("*Text.padY", px(7))
 
-        header = tk.Frame(root, bg="#142b49", padx=self.gap, pady=px(6 if compact else 13))
-        header.pack(fill="x")
-        tk.Label(header, text="SSH", fg="white", bg=accent, font=("Segoe UI", 11, "bold"),
-                 padx=px(8), pady=px(3)).pack(side="left")
-        tk.Label(header, text="免密登录管理", bg="#142b49", fg="white",
-                 font=("Microsoft YaHei UI", 15, "bold")).pack(side="left", padx=px(10))
-        tk.Label(header, text="同一 IP 可按端口分别保存    /    密码不会保存", bg="#142b49", fg="#c1d6ef",
-                 font="TkDefaultFont").pack(side="right")
-
     def _build(self):
         pad = self.gap
         form = ttk.LabelFrame(self.root, text="服务器信息")
