@@ -3125,10 +3125,7 @@ def run_gui(initial_dir=None):
             self.editable = editable
             f = ttk.Frame(self.body)
             f.pack(fill="both", expand=True)
-            self.txt = tk.Text(f, width=110, height=min(36, max(16, int(app.root.winfo_height() / app.scale / 16) - 8)), font=("Consolas", 10), wrap="none", undo=True)
-            xs = ttk.Scrollbar(f, orient="horizontal", command=self.txt.xview)
-            xs.pack(side="bottom", fill="x")
-            self.txt.configure(xscrollcommand=xs.set)
+            self.txt = tk.Text(f, width=110, height=min(36, max(16, int(app.root.winfo_height() / app.scale / 16) - 8)), font=("Consolas", 10), wrap="char", undo=True)
             sb = ttk.Scrollbar(f, orient="vertical", command=self.txt.yview)
             self.txt.configure(yscrollcommand=sb.set)
             self.txt.pack(side="left", fill="both", expand=True)
