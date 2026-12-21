@@ -1784,7 +1784,7 @@ def run_gui(initial_dir=None):
             r1.pack(fill="x")
             ttk.Label(r1, text="清单目录").pack(side="left")
             self.dir_var = tk.StringVar()
-            ttk.Entry(r1, textvariable=self.dir_var, state="readonly").pack(side="left", fill="x", expand=True, padx=p)
+            ttk.Label(r1, textvariable=self.dir_var, anchor="w").pack(side="left", fill="x", expand=True, padx=p)
             ttk.Button(r1, text="切换…", command=self.switch_dir).pack(side="left")
             ttk.Button(r1, text="重新加载", command=lambda: self.load_dir(self.dir_var.get())).pack(side="left", padx=(p, 0))
 
