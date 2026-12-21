@@ -11,6 +11,7 @@ BatchGitPull —— 批量对「总项目文件夹」下的多个 git 仓库执�
   自测                     python batch_git_pull.pyw --selftest
 
 批量只做 git pull；界面上可对单个仓库「提交并推送 / 推送」（先提交，再拉取合并远端，最后推送）。
+界面左侧是目录列表（只是本地记录，移除不删任何文件），右侧可在当前目录下 git clone 新项目。
 从不执行 stash / reset / checkout / clean / force push，失败如实报告。
 
 服务器模式：首次连接用密码登录一次，把本机专用公钥写入服务器 ~/.ssh/authorized_keys，
@@ -66,12 +67,13 @@ except ImportError:  # 仅 CLI / 自测时允许没有 Tk
 
 APP_NAME = "BatchGitPull"
 PULL_TIMEOUT = 120
+CLONE_TIMEOUT = 900
 FETCH_TIMEOUT = 60
 CHECK_TIMEOUT = 15
 CHECK_INTERVALS = (0, 5, 10, 30, 60)   # 自动检查间隔（分钟），0 = 关闭
 DEFAULT_CHECK_MINUTES = 10
 FOCUS_RECHECK_SECONDS = 15             # 窗口重新获得焦点时，距上次检查超过该秒数就刷新本地状态
-MAX_RECENT = 10
+MAX_DIRS = 100
 MAX_JOBS = 8
 DEFAULT_JOBS = 4
 DETACHED_LABEL = "(游离 HEAD)"
@@ -87,6 +89,7 @@ ST_TIMEOUT = "超时"
 ST_CANCEL = "已取消"
 ST_PUSHED = "已推送"
 ST_CONFLICT = "有冲突"
+ST_CLONED = "已克隆"
 BAD_STATUSES = (ST_FAIL, ST_TIMEOUT, ST_CONFLICT)
 
 # 「提交推送」列的动作
@@ -141,6 +144,12 @@ ERROR_RULES = [
      "未配置提交者身份（git config user.name / user.email）"),
     (("git: not found", "git: command not found"),
      "服务器上未安装 git（或不在 PATH 中）"),
+    (("already exists and is not an empty directory",),
+     "目标目录已存在且不为空"),
+    (("not found in upstream",),
+     "远端不存在该分支"),
+    (("Host key verification failed",),
+     "SSH 主机指纹未确认：请先在该机器上手动连接一次 git 服务器"),
 ]
 
 MSG_MERGE_PENDING = "上次合并未完成，需先解决冲突并提交"
@@ -229,6 +238,7 @@ class ScanResult:
     repos: list
     ignored: int
     root_is_repo: bool
+    root: str = ""              # 扫描目录的绝对路径（服务器上为 pwd 结果）
 
 
 @dataclass
@@ -247,9 +257,9 @@ class GitOutput:
 
     def render(self):
         if self.host:
-            lines = [f"$ [{self.host}] " + shell_join(self.cmd)]
+            lines = [f"$ [{self.host}] " + redact(shell_join(self.cmd))]
         else:
-            lines = ["$ " + subprocess.list2cmdline(self.cmd)]
+            lines = ["$ " + redact(subprocess.list2cmdline(self.cmd))]
         if self.text:
             lines.append(self.text)
         if self.timed_out:
@@ -760,7 +770,7 @@ def _parse_remote_scan(data, backend):
     if root_branch is not None:
         base = posixpath.basename(root.rstrip("/")) or root
         repos.insert(0, Repo(f"{base} (根目录)", root, root_branch, backend))
-    return ScanResult(repos, ignored, root_branch is not None)
+    return ScanResult(repos, ignored, root_branch is not None, root)
 
 
 # ---------------------------------------------------------------------------
@@ -1430,7 +1440,7 @@ def _scan_local(root):
     else:
         branches = []
     repos = [Repo(n, p, b) for (n, p), b in zip(candidates, branches)]
-    return ScanResult(repos, ignored, root_is_repo)
+    return ScanResult(repos, ignored, root_is_repo, root)
 
 
 def scan_repos(root):
@@ -1913,6 +1923,77 @@ def commit_push_repo(repo, message=None, paths=(), token=None):
             return done(ST_FAIL, f"{prefix()}推送失败：{msg}")
     return done(ST_FAIL, f"{prefix()}推送失败")
 
+# ---------------------------------------------------------------------------
+# 克隆（在当前目录下 git clone 一个新项目；本机或服务器）
+# ---------------------------------------------------------------------------
+
+_RE_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+_RE_BAD_REF = re.compile(r"[\s~^:?*\[\\]|\.\.|@\{|//|^/|/$|\.$|\.lock$|^-")
+_BAD_NAME_CHARS = set('/\\<>:"|?*')
+
+
+def clone_dir_name(url):
+    """由 git 地址推断目录名：.../group/proj.git -> proj；推断不出返回空串。"""
+    s = (url or "").strip().rstrip("/\\")
+    if s.lower().endswith(".git"):
+        s = s[:-4]
+    s = s.rstrip("/\\")
+    name = re.split(r"[/\\:]", s)[-1] if s else ""
+    return name if name and name not in (".", "..") and not name.startswith("-") else ""
+
+
+def validate_clone(url, branch, name):
+    """校验克隆参数，返回 (url, branch, name)；不合法抛 ValueError（中文原因）。"""
+    url, branch, name = (url or "").strip(), (branch or "").strip(), (name or "").strip()
+    if not url:
+        raise ValueError("请填写 git 地址")
+    if len(url) > 2048 or _RE_CTRL.search(url) or " " in url:
+        raise ValueError("git 地址含非法字符")
+    if url.startswith("-"):
+        raise ValueError("git 地址不能以 - 开头")
+    if branch and (len(branch) > 255 or _RE_CTRL.search(branch) or _RE_BAD_REF.search(branch)):
+        raise ValueError("分支名不合法")
+    name = name or clone_dir_name(url)
+    if not name:
+        raise ValueError("请填写目录名")
+    if (len(name) > 255 or name in (".", "..") or name.startswith("-") or name.endswith((" ", "."))
+            or _RE_CTRL.search(name) or any(c in _BAD_NAME_CHARS for c in name)):
+        raise ValueError("目录名不合法（不能含 / \\ : * ? \" < > | 等字符）")
+    return url, branch, name
+
+
+def clone_repo(backend, root, url, branch="", name="", token=None):
+    """在 root 下 git clone url 到 root/name；branch 为空时用远端默认分支。返回 PullResult。"""
+    token = token or CancelToken()
+    be = backend or LOCAL
+    t0 = time.monotonic()
+    logs = []
+
+    def done(status, message):
+        return PullResult(status, message, "\n\n".join(logs), time.monotonic() - t0)
+
+    try:
+        url, branch, name = validate_clone(url, branch, name)
+    except ValueError as e:
+        return done(ST_FAIL, str(e))
+    if token.cancelled:
+        return done(ST_CANCEL, "已取消")
+    if be.exists(be.join(root, name), token):
+        return done(ST_FAIL, f"目录已存在：{name}")
+    args = ["clone", "--no-progress"] + (["--branch", branch] if branch else []) + ["--", url, name]
+    r = be.run_git(root, args, CLONE_TIMEOUT, token)
+    logs.append(r.render())
+    if token.cancelled:
+        return done(ST_CANCEL, "已取消")
+    if r.timed_out:
+        return done(ST_TIMEOUT, f"克隆超过 {r.timeout:.0f} 秒，已终止")
+    if r.rc != 0:
+        return done(ST_FAIL, classify_error(r.text) or f"git 退出码 {r.rc}")
+    r = be.run_git(be.join(root, name), ["symbolic-ref", "--short", "-q", "HEAD"], CHECK_TIMEOUT, token)
+    logs.append(r.render())
+    got = r.out.strip() if r.rc == 0 else ""
+    return done(ST_CLONED, f"已克隆到 {name}" + (f"（分支 {got}）" if got else ""))
+
 
 def find_tortoisegit():
     p = shutil.which("TortoiseGitProc")
@@ -1933,13 +2014,13 @@ def find_tortoisegit():
 
 DEFAULT_CONFIG = {
     "last_dir": "",
-    "recent": [],
+    "dirs": [],                 # 左侧目录列表（本机路径或 ssh://…），只是本地记录
     "unchecked": {},
     "ff_only": True,
     "jobs": DEFAULT_JOBS,
     "check_minutes": DEFAULT_CHECK_MINUTES,
-    "width": 1000,
-    "height": 680,
+    "width": 1180,
+    "height": 720,
 }
 
 
@@ -1954,12 +2035,42 @@ def dir_key(path):
     return os.path.normcase(os.path.abspath(path))
 
 
+def normalize_dirs(items):
+    """目录列表：只留非空字符串，按 dir_key 去重（保留先出现的），最多 MAX_DIRS 个。"""
+    seen, dirs = set(), []
+    for p in items if isinstance(items, list) else []:
+        if not isinstance(p, str) or not p.strip():
+            continue
+        p = p.strip()
+        key = dir_key(p)
+        if key not in seen:
+            seen.add(key)
+            dirs.append(p)
+    return dirs[:MAX_DIRS]
+
+
+def dir_label(loc):
+    """目录列表的两列：(目录名, 所在位置)。"""
+    parsed = None
+    try:
+        parsed = parse_location(loc)
+    except SshError:
+        pass
+    if parsed:
+        server, path = parsed
+        where = server.ip if server.port == 22 else f"{server.ip}:{server.port}"
+        return posixpath.basename(path.rstrip("/")) or path, where
+    return os.path.basename(loc.rstrip("\\/")) or loc, "本机"
+
+
 def load_config():
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     try:
         with open(config_path(), encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict):
+            if "dirs" not in data and isinstance(data.get("recent"), list):
+                data["dirs"] = data["recent"]   # 旧版「最近目录」迁移为目录列表
             for k, default in DEFAULT_CONFIG.items():
                 v = data.get(k)
                 if isinstance(default, bool):
@@ -1970,8 +2081,7 @@ def load_config():
     except Exception:
         pass
     try:
-        cfg["recent"] = [p for p in cfg["recent"] if isinstance(p, str)
-                         and (is_remote_location(p) or os.path.isdir(p))][:MAX_RECENT]
+        cfg["dirs"] = normalize_dirs(cfg["dirs"])
         cfg["unchecked"] = {k: [n for n in v if isinstance(n, str)]
                             for k, v in cfg["unchecked"].items() if isinstance(v, list)}
         cfg["jobs"] = max(1, min(MAX_JOBS, cfg["jobs"]))
@@ -2015,7 +2125,7 @@ def set_dpi_awareness():
 
 STATUS_TAG = {
     ST_UPDATED: "ok", ST_FAIL: "bad", ST_TIMEOUT: "bad", ST_RUN: "run",
-    ST_CANCEL: "muted", ST_IDLE: "muted", ST_PUSHED: "ok", ST_CONFLICT: "bad",
+    ST_CANCEL: "muted", ST_IDLE: "muted", ST_PUSHED: "ok", ST_CONFLICT: "bad", ST_CLONED: "ok",
 }
 
 
@@ -2057,21 +2167,25 @@ class App:
         self.pending = None          # 检查进行中时点了拉取/提交推送：检查停止后再执行的回调
         self.op_iid = None           # 正在提交推送的行
         self.backend = LOCAL         # 当前位置的执行后端（服务器位置为 SSH 会话池）
+        self.scan_ok = False         # 当前目录已扫描成功（可在其下克隆）
+        self.scan_root = ""          # 当前目录的绝对路径（服务器上为 pwd 结果）
+        self.after_scan = None       # 克隆成功后重新扫描时要选中的 (目录名, PullResult)
+        self.dir_iids = {}           # 左侧目录列表 iid -> 位置
+        self._dir_sync = False       # 程序设置目录列表选中项时，忽略选中事件
 
         self._setup_style()
         self._build()
+        self._refresh_dir_list()
         self._update_controls()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind("<FocusIn>", self._on_focus, add="+")
         self.root.after(100, self._poll)
 
-        start = initial_dir or self.cfg.get("last_dir") or ""
-        if start and (is_remote_location(start) or os.path.isdir(start)):
+        start = initial_dir or self.cfg.get("last_dir") or (self.cfg["dirs"] or [""])[0]
+        if start:
             self.root.after(50, lambda: self.open_dir(start))
-        elif initial_dir:
-            self._set_status(f"目录不存在：{initial_dir}")
         else:
-            self._set_status("请选择总项目文件夹")
+            self._set_status("请添加总项目文件夹")
 
     def px(self, v):
         return int(v * self.scale)
@@ -2097,43 +2211,28 @@ class App:
         top.pack(fill="x")
         ttk.Label(top, text="目录:").pack(side="left")
         self.dir_var = tk.StringVar()
-        self.dir_box = ttk.Combobox(top, textvariable=self.dir_var, values=self.cfg["recent"])
+        self.dir_box = ttk.Entry(top, textvariable=self.dir_var)
         self.dir_box.pack(side="left", fill="x", expand=True, padx=4)
         self.dir_box.bind("<Return>", lambda e: self.open_dir(self.dir_var.get()))
-        self.dir_box.bind("<<ComboboxSelected>>", lambda e: self.open_dir(self.dir_var.get()))
-        self.btn_browse = ttk.Button(top, text="浏览…", command=self.browse)
-        self.btn_browse.pack(side="left", padx=2)
-        self.btn_server = ttk.Button(top, text="服务器…", command=self.connect_server)
-        self.btn_server.pack(side="left", padx=2)
         self.btn_rescan = ttk.Button(top, text="重新扫描", command=self.rescan)
         self.btn_rescan.pack(side="left", padx=2)
         self.btn_check = ttk.Button(top, text="检查状态", command=lambda: self.start_check(True))
         self.btn_check.pack(side="left", padx=2)
-
-        bar = ttk.Frame(root, padding=(pad, 2, pad, 4))
-        bar.pack(fill="x")
-        self.sel_buttons = []
-        for text, cmd in (("全选", self.check_all), ("全不选", self.check_none),
-                          ("反选", self.check_invert), ("选中失败项", self.check_failed),
-                          ("选中待拉取", self.check_behind)):
-            b = ttk.Button(bar, text=text, command=cmd)
-            b.pack(side="left", padx=(0, 4))
-            self.sel_buttons.append(b)
         self.interval_labels = {m: (f"{m} 分钟" if m else "关闭") for m in CHECK_INTERVALS}
         self.interval_var = tk.StringVar(value=self.interval_labels[self.cfg["check_minutes"]])
-        self.interval_box = ttk.Combobox(bar, textvariable=self.interval_var, width=7,
+        self.interval_box = ttk.Combobox(top, textvariable=self.interval_var, width=7,
                                          state="readonly", values=list(self.interval_labels.values()))
         self.interval_box.bind("<<ComboboxSelected>>", self._on_interval)
         self.interval_box.pack(side="right")
-        ttk.Label(bar, text="自动检查:").pack(side="right", padx=(12, 2))
+        ttk.Label(top, text="自动检查:").pack(side="right", padx=(12, 2))
         self.jobs_var = tk.StringVar(value=str(self.cfg["jobs"]))
-        self.jobs_box = ttk.Combobox(bar, textvariable=self.jobs_var, width=3, state="readonly",
+        self.jobs_box = ttk.Combobox(top, textvariable=self.jobs_var, width=3, state="readonly",
                                      values=[str(i) for i in range(1, MAX_JOBS + 1)])
         self.jobs_box.pack(side="right")
-        ttk.Label(bar, text="并发:").pack(side="right", padx=(12, 2))
+        ttk.Label(top, text="并发:").pack(side="right", padx=(12, 2))
         self.ff_var = tk.BooleanVar(value=self.cfg["ff_only"])
-        self.ff_check = ttk.Checkbutton(bar, text="仅快进（--ff-only）", variable=self.ff_var)
-        self.ff_check.pack(side="right")
+        self.ff_check = ttk.Checkbutton(top, text="仅快进（--ff-only）", variable=self.ff_var)
+        self.ff_check.pack(side="right", padx=(12, 0))
 
         # 底部（先 pack，保证缩小窗口时仍可见）
         sb = ttk.Frame(root, padding=(pad, 2, pad, pad))
@@ -2157,8 +2256,53 @@ class App:
         self.btn_copy = ttk.Button(act, text="复制失败摘要", command=self.copy_failures)
         self.btn_copy.pack(side="right")
 
-        paned = ttk.PanedWindow(root, orient="vertical")
-        paned.pack(fill="both", expand=True, padx=pad)
+        main = ttk.PanedWindow(root, orient="horizontal")
+        main.pack(fill="both", expand=True, padx=pad, pady=(4, 0))
+
+        # 左：目录列表
+        left = ttk.Frame(main)
+        ttk.Label(left, text="目录列表").pack(anchor="w", pady=(0, 2))
+        lb = ttk.Frame(left)
+        lb.pack(side="bottom", fill="x", pady=(4, 0))
+        self.btn_browse = ttk.Button(lb, text="添加目录…", command=self.browse)
+        self.btn_server = ttk.Button(lb, text="服务器…", command=self.connect_server)
+        self.btn_del_dir = ttk.Button(lb, text="移除", command=self.remove_dir)
+        for i, b in enumerate((self.btn_browse, self.btn_server, self.btn_del_dir)):
+            b.grid(row=0, column=i, sticky="we", padx=(0 if i == 0 else 2, 0))
+            lb.columnconfigure(i, weight=1, uniform="dirbtn")
+        lf = ttk.Frame(left)
+        lf.pack(fill="both", expand=True)
+        self.dir_tree = ttk.Treeview(lf, columns=("where",), show="tree", selectmode="browse")
+        self.dir_tree.column("#0", width=self.px(140), stretch=True)
+        self.dir_tree.column("where", width=self.px(110), stretch=False, anchor="w")
+        self.dir_tree.tag_configure("remote", foreground="#0969da")
+        dvsb = ttk.Scrollbar(lf, orient="vertical", command=self.dir_tree.yview)
+        self.dir_tree.configure(yscrollcommand=dvsb.set)
+        self.dir_tree.pack(side="left", fill="both", expand=True)
+        dvsb.pack(side="right", fill="y")
+        self.dir_tree.bind("<<TreeviewSelect>>", self._on_dir_select)
+        self.dir_tree.bind("<Delete>", lambda e: self.remove_dir())
+        main.add(left, weight=0)
+
+        # 右：当前目录下的项目
+        right = ttk.Frame(main)
+        main.add(right, weight=1)
+        bar = ttk.Frame(right, padding=(pad, 0, 0, 4))
+        bar.pack(fill="x")
+        self.sel_buttons = []
+        for text, cmd in (("全选", self.check_all), ("全不选", self.check_none),
+                          ("反选", self.check_invert), ("选中失败项", self.check_failed),
+                          ("选中待拉取", self.check_behind)):
+            b = ttk.Button(bar, text=text, command=cmd)
+            b.pack(side="left", padx=(0, 4))
+            self.sel_buttons.append(b)
+        self.btn_clone = ttk.Button(bar, text="克隆项目…", command=self.clone_project)
+        self.btn_clone.pack(side="right")
+        self.btn_pull_sel = ttk.Button(bar, text="更新选中项目", command=self.pull_selected)
+        self.btn_pull_sel.pack(side="right", padx=4)
+
+        paned = ttk.PanedWindow(right, orient="vertical")
+        paned.pack(fill="both", expand=True, padx=(pad, 0))
 
         tf = ttk.Frame(paned)
         cols = ("check", "name", "branch", "sync", "action", "status", "message", "time")
@@ -2208,7 +2352,8 @@ class App:
         self.menu = tk.Menu(root, tearoff=0)
         self.menu.add_command(label="打开目录", command=lambda: self._open_folder(self.menu_iid))
         self.menu.add_command(label="复制说明", command=lambda: self._copy_message(self.menu_iid))
-        self.menu.add_command(label="仅重试此项", command=lambda: self.start_pull([self.menu_iid]))
+        self.menu.add_command(label="更新此项目（git pull）",
+                              command=lambda: self.start_pull([self.menu_iid]))
         self.menu.add_command(label=ACT_COMMIT_PUSH, command=lambda: self.do_action(self.menu_iid))
 
     # ---- 状态 ----
@@ -2223,7 +2368,10 @@ class App:
                   self.interval_box,
                   *self.sel_buttons]:
             w.state(["disabled"] if busy else ["!disabled"])
+        self.btn_del_dir.state(["disabled"] if self.running else ["!disabled"])
         self.btn_start.state(["!disabled"] if (not busy and has_rows) else ["disabled"])
+        self.btn_pull_sel.state(["!disabled"] if (not busy and has_rows) else ["disabled"])
+        self.btn_clone.state(["!disabled"] if (not busy and self.scan_ok) else ["disabled"])
         self.btn_stop.state(["!disabled"] if (self.running and not self.token.cancelled) else ["disabled"])
         self.btn_check.configure(text="检查中…" if self.checking else "检查状态")
         self.btn_check.state(["!disabled"] if (not busy and has_rows and not self.checking)
@@ -2296,7 +2444,7 @@ class App:
         self.open_dir(self.dir_var.get() or self.root_dir or "")
 
     def open_dir(self, path):
-        if self.running or self.scanning:
+        if self.running:
             return
         path = (path or "").strip().strip('"').strip()
         if not path:
@@ -2311,9 +2459,6 @@ class App:
             self._open_remote(server, rpath)
             return
         path = os.path.abspath(os.path.expanduser(path))
-        if not os.path.isdir(path):
-            self._set_status(f"目录不存在：{path}")
-            return
         gen = self._begin_open(path, os.path.basename(path.rstrip("\\/")) or path)
         self._set_status(f"正在扫描 {path} …")
         threading.Thread(target=self._scan_worker, args=(gen, path), daemon=True).start()
@@ -2323,7 +2468,10 @@ class App:
         self._save_checks()
         self._abandon_check()
         self.root_dir = loc
+        self.scan_ok = False
+        self.scan_root = ""
         self.dir_var.set(loc)
+        self._sync_dir_selection()
         # 目录名放最前：任务栏会截断长标题，多开时靠它区分；同名目录再靠完整路径区分
         self.root.title(f"{name} - {APP_NAME} - {loc}")
         self.tree.delete(*self.tree.get_children())
@@ -2423,10 +2571,104 @@ class App:
 
     def _remember_dir(self, path):
         key = dir_key(path)
-        recent = [path] + [p for p in self.cfg["recent"] if dir_key(p) != key]
-        self.cfg["recent"] = recent[:MAX_RECENT]
         self.cfg["last_dir"] = path
-        self.dir_box.configure(values=self.cfg["recent"])
+        if all(dir_key(p) != key for p in self.cfg["dirs"]):
+            self.cfg["dirs"] = normalize_dirs(self.cfg["dirs"] + [path])
+            self._refresh_dir_list()
+        save_config(self.cfg)
+
+    # ---- 左侧目录列表 ----
+    def _refresh_dir_list(self):
+        self.dir_tree.delete(*self.dir_tree.get_children())
+        self.dir_iids.clear()
+        for i, loc in enumerate(self.cfg["dirs"]):
+            iid = f"d{i}"
+            name, where = dir_label(loc)
+            self.dir_tree.insert("", "end", iid=iid, text=name, values=(where,),
+                                 tags=("remote",) if is_remote_location(loc) else ())
+            self.dir_iids[iid] = loc
+        self._sync_dir_selection()
+
+    def _sync_dir_selection(self):
+        """让目录列表的选中项与当前目录一致（不触发切换）。"""
+        key = dir_key(self.root_dir) if self.root_dir else None
+        iid = next((i for i, loc in self.dir_iids.items() if key and dir_key(loc) == key), None)
+        if tuple(self.dir_tree.selection()) == ((iid,) if iid else ()):
+            return
+        self._dir_sync = True
+        if iid:
+            self.dir_tree.selection_set(iid)
+            self.dir_tree.focus(iid)
+            self.dir_tree.see(iid)
+        else:
+            self.dir_tree.selection_set(())
+        # 选中事件是排队的虚拟事件，处理完它之后再解除屏蔽
+        self.root.after_idle(lambda: setattr(self, "_dir_sync", False))
+
+    def _on_dir_select(self, _e=None):
+        if self._dir_sync:
+            return
+        sel = self.dir_tree.selection()
+        loc = self.dir_iids.get(sel[0]) if sel else None
+        if loc is None:
+            return
+        if (self.root_dir and dir_key(loc) == dir_key(self.root_dir)
+                and (self.scanning or self.scan_ok)):
+            return
+        if self.running:
+            self._set_status("正在执行 git 操作，完成后再切换目录")
+            self._sync_dir_selection()
+            return
+        self.open_dir(loc)
+
+    def remove_dir(self):
+        sel = self.dir_tree.selection()
+        loc = self.dir_iids.get(sel[0]) if sel else None
+        if loc is None:
+            self._set_status("请先在目录列表中选中要移除的目录")
+            return
+        key = dir_key(loc)
+        current = bool(self.root_dir) and dir_key(self.root_dir) == key
+        if current and self.running:
+            self._set_status("正在执行 git 操作，完成后再移除")
+            return
+        name, where = dir_label(loc)
+        if not messagebox.askyesno(APP_NAME, f"从目录列表移除「{name}」（{where}）？\n\n{loc}",
+                                   parent=self.root):
+            return
+        dirs = self.cfg["dirs"]
+        idx = next((i for i, p in enumerate(dirs) if dir_key(p) == key), len(dirs))
+        self.cfg["dirs"] = [p for p in dirs if dir_key(p) != key]
+        self.cfg["unchecked"].pop(key, None)
+        if self.cfg.get("last_dir") and dir_key(self.cfg["last_dir"]) == key:
+            self.cfg["last_dir"] = ""
+        if current:
+            self._close_dir()
+        save_config(self.cfg)
+        self._refresh_dir_list()
+        self._set_status(f"已从目录列表移除 {name}")
+        if current and self.cfg["dirs"]:
+            self.open_dir(self.cfg["dirs"][min(idx, len(self.cfg["dirs"]) - 1)])
+
+    def _close_dir(self):
+        """关闭当前目录：清空右侧、丢弃进行中的扫描/检查、断开服务器连接。"""
+        self._abandon_check()
+        self.scan_gen += 1
+        self.scanning = False
+        self.root_dir = None
+        self.scan_ok = False
+        self.scan_root = ""
+        self.after_scan = None
+        self.dir_var.set("")
+        self.root.title(APP_NAME)
+        self.tree.delete(*self.tree.get_children())
+        self.rows.clear()
+        self.run_total = self.run_done = 0
+        self._update_summary()
+        self._update_sync_summary()
+        self._show_detail()
+        self._set_backend(LOCAL)
+        self._update_controls()
 
     def _save_checks(self):
         if not self.root_dir or not self.rows:
@@ -2439,6 +2681,8 @@ class App:
             self.cfg["unchecked"].pop(key, None)
 
     def _on_scan_done(self, res):
+        self.scan_ok = True
+        self.scan_root = res.root
         self._remember_dir(self.root_dir)
         unchecked = set(self.cfg["unchecked"].get(dir_key(self.root_dir), []))
         for i, repo in enumerate(res.repos):
@@ -2458,9 +2702,20 @@ class App:
         if res.ignored:
             parts.append(f"已忽略 {res.ignored} 个非 git 目录")
         self._set_status("；".join(parts))
+        cloned, self.after_scan = self.after_scan, None
         if res.repos:
-            self.tree.selection_set("r0")
-            self.tree.focus("r0")
+            sel = "r0"
+            if cloned is not None:
+                name, cres = cloned
+                sel = next((iid for iid, r in self.rows.items() if r["repo"].name == name), sel)
+                if self.rows[sel]["repo"].name == name:
+                    self.rows[sel].update(status=cres.status, message=cres.message,
+                                          detail=cres.detail, seconds=cres.seconds)
+                    self._render_row(sel)
+                    self._set_status(f"{name}：{cres.message}")
+            self.tree.selection_set(sel)
+            self.tree.focus(sel)
+            self.tree.see(sel)
             self.start_check(True, quiet=True)  # 结果汇总在右下角，左侧保留扫描提示
 
     # ---- 勾选 ----
@@ -2729,6 +2984,72 @@ class App:
             return
         # pull 已获取过远端，这里只刷新本地状态
         self.start_check(False, quiet=True)
+
+    def pull_selected(self):
+        sel = [iid for iid in self.tree.selection() if iid in self.rows]
+        if not sel:
+            self._set_status("请先在列表中选中要更新的项目")
+            return
+        self.start_pull(sel)
+
+    # ---- 克隆 ----
+    def clone_project(self):
+        if self.running or self.scanning or not self.scan_ok:
+            return
+        names = {r["repo"].name for r in self.rows.values()}
+        dlg = CloneDialog(self, self.scan_root, self.backend, names)
+        if dlg.result is not None:
+            self._start_clone(*dlg.result)
+
+    def _start_clone(self, url, branch, name):
+        if self.running or self.scanning or not self.scan_ok:
+            return
+        if self.checking:
+            self.pending = lambda: self._start_clone(url, branch, name)
+            self.check_token.cancel()
+            self._set_status("正在停止状态检查，随后开始克隆…")
+            return
+        self.token = CancelToken()
+        self.running = True
+        self.btn_stop.configure(text="停止")
+        self._update_controls()
+        self.progress.configure(mode="indeterminate")
+        self.progress.start(15)
+        self.progress_var.set("")
+        self.summary_var.set("")
+        where = f"{self.backend.host}:" if self.backend.remote else ""
+        self._set_status(f"正在克隆 {redact(url)} 到 {where}{self.backend.join(self.scan_root, name)} …")
+        threading.Thread(target=self._clone_worker,
+                         args=(self.scan_gen, self.backend, self.scan_root, url, branch, name,
+                               self.token), daemon=True).start()
+
+    def _clone_worker(self, gen, be, root, url, branch, name, token):
+        try:
+            res = clone_repo(be, root, url, branch, name, token)
+        except Exception:
+            res = PullResult(ST_FAIL, "内部错误（详见详情）", traceback.format_exc(), 0.0)
+        self.events.put(("clone_done", gen, name, res))
+
+    def _on_clone_done(self, gen, name, res):
+        self.running = False
+        self.progress.stop()
+        self.progress.configure(mode="determinate")
+        self.btn_stop.configure(text="停止")
+        self._update_summary()
+        self._update_controls()
+        if self.closing:
+            self._destroy()
+            return
+        if gen != self.scan_gen:
+            return
+        if res.status == ST_CLONED:
+            self.after_scan = (name, res)
+            self.open_dir(self.root_dir)   # 重新扫描，新项目出现在列表中并被选中
+            return
+        self._set_status(f"克隆 {name}：{res.status}  {res.message}".rstrip())
+        self.tree.selection_set(())
+        self.detail.delete("1.0", "end")
+        self.detail.insert("1.0", f"克隆 {name}：{res.status}  {res.message}\n\n{res.detail}")
 
     # ---- 提交推送 ----
     def _row_action(self, iid):
@@ -3084,6 +3405,8 @@ class App:
             self._on_run_done()
         elif kind == "op_done":
             self._on_op_done(ev[1], ev[2])
+        elif kind == "clone_done":
+            self._on_clone_done(ev[1], ev[2], ev[3])
         elif kind == "changes":
             # 对话框是模态的（内部有事件循环），放到 after_idle 里打开，避免阻塞本次队列处理
             self.root.after_idle(lambda: self._on_changes(ev[1], ev[2], ev[3]))
@@ -3181,6 +3504,83 @@ class ServerDialog:
             self.note_var.set(str(e))
             return
         self.result = (Server(ip, port, user), path, self.vars["password"].get() or None)
+        self.top.destroy()
+
+    def cancel(self):
+        self.result = None
+        self.top.destroy()
+
+
+class CloneDialog:
+    """模态对话框：在当前目录下克隆新项目。result = (git 地址, 分支或空, 目录名) 或 None。"""
+
+    def __init__(self, app, root, backend, existing=()):
+        self.result = None
+        self.existing = set(existing)
+        self.root = root
+        self.backend = backend
+        px = app.px
+        top = self.top = tk.Toplevel(app.root)
+        top.title("克隆项目")
+        top.transient(app.root)
+        top.resizable(False, False)
+        frm = ttk.Frame(top, padding=px(12))
+        frm.pack(fill="both", expand=True)
+        self.vars = {}
+        entries = {}
+        for i, (key, label) in enumerate((("url", "Git 地址："), ("branch", "分支："),
+                                          ("name", "目录名："))):
+            ttk.Label(frm, text=label).grid(row=i, column=0, sticky="e", pady=3)
+            v = tk.StringVar()
+            e = ttk.Entry(frm, textvariable=v, width=60)
+            e.grid(row=i, column=1, sticky="we", pady=3)
+            self.vars[key] = v
+            entries[key] = e
+        ttk.Label(frm, text="留空 = 默认分支", foreground="#808080").grid(
+            row=1, column=2, sticky="w", padx=(6, 0))
+        self.target_var = tk.StringVar()
+        ttk.Label(frm, textvariable=self.target_var, foreground="#808080").grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.note_var = tk.StringVar()
+        ttk.Label(frm, textvariable=self.note_var, foreground="#cf222e", wraplength=px(480),
+                  justify="left").grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        btns = ttk.Frame(frm)
+        btns.grid(row=5, column=0, columnspan=3, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="克隆", command=self.ok).pack(side="left", padx=6)
+        ttk.Button(btns, text="取消", command=self.cancel).pack(side="left")
+
+        self.name_edited = False
+        entries["name"].bind("<Key>", lambda e: setattr(self, "name_edited", True))
+        self.vars["url"].trace_add("write", self._on_url)
+        self.vars["name"].trace_add("write", lambda *_: self._update_target())
+        self._update_target()
+        top.bind("<Return>", lambda e: self.ok())
+        top.bind("<Escape>", lambda e: self.cancel())
+        top.protocol("WM_DELETE_WINDOW", self.cancel)
+        top.grab_set()
+        entries["url"].focus_set()
+        top.wait_window()
+
+    def _on_url(self, *_):
+        if not self.name_edited or not self.vars["name"].get().strip():
+            self.name_edited = False
+            self.vars["name"].set(clone_dir_name(self.vars["url"].get()))
+
+    def _update_target(self):
+        name = self.vars["name"].get().strip()
+        host = f"{self.backend.host}:" if self.backend.remote else ""
+        self.target_var.set(f"克隆到：{host}{self.backend.join(self.root, name or '…')}")
+
+    def ok(self):
+        try:
+            url, branch, name = validate_clone(*(self.vars[k].get() for k in ("url", "branch", "name")))
+        except ValueError as e:
+            self.note_var.set(str(e))
+            return
+        if name in self.existing:
+            self.note_var.set(f"目录已存在：{name}")
+            return
+        self.result = (url, branch, name)
         self.top.destroy()
 
     def cancel(self):
@@ -3895,6 +4295,60 @@ def run_selftest():
         except ScanError:
             check("不存在的目录 -> ScanError", True)
 
+        check("扫描 -> 返回绝对根目录", res.root == os.path.abspath(work), res.root)
+
+        out("\n== 克隆 ==")
+        for u, want in (("https://h/group/proj.git", "proj"), ("git@h:group/proj.git", "proj"),
+                        ("https://h/group/proj/", "proj"), ("C:\\src\\demo.git", "demo"),
+                        ("", ""), ("https://h/-x.git", "")):
+            check(f"clone_dir_name: {u!r}", clone_dir_name(u) == want, clone_dir_name(u))
+        for args, ok in ((("https://h/a.git", "", ""), True), (("https://h/a.git", "feat/x", "b"), True),
+                         (("", "", "a"), False), (("-uhttps://h/a.git", "", "a"), False),
+                         (("https://h/a b.git", "", "a"), False), (("https://h/a.git", "-x", ""), False),
+                         (("https://h/a.git", "a..b", ""), False), (("https://h/a.git", "a b", ""), False),
+                         (("https://h/a.git", "", "../a"), False), (("https://h/a.git", "", "a/b"), False),
+                         (("https://h/a.git", "", ".."), False), (("https://h/a.git", "", "-a"), False)):
+            try:
+                validate_clone(*args)
+                got = True
+            except ValueError:
+                got = False
+            check(f"validate_clone: {args}", got == ok)
+        rd = GitOutput(["git", "clone", "--", "https://u:tok@h/x.git", "x"], 0, "", "", False, 1).render()
+        check("克隆命令行脱敏", "tok" not in rd and "***@h" in rd, rd)
+        c_bare, c_seed = new_remote("c_src")
+        g(c_seed, "checkout", "-q", "-b", "dev")
+        g(c_seed, "push", "-q", "origin", "dev")
+        clwork = os.path.join(tmp, "clone_work")
+        os.makedirs(clwork)
+        r = clone_repo(LOCAL, clwork, c_bare)
+        check("克隆: 默认分支", r.status == ST_CLONED and read_branch(os.path.join(clwork, "c_src")) == "main",
+              f"{r.status} {r.message}")
+        r = clone_repo(LOCAL, clwork, c_bare, "dev", "c_dev")
+        check("克隆: 指定分支与目录名", r.status == ST_CLONED and
+              read_branch(os.path.join(clwork, "c_dev")) == "dev" and "dev" in r.message,
+              f"{r.status} {r.message}")
+        r = clone_repo(LOCAL, clwork, c_bare)
+        check("克隆: 目录已存在 -> 失败", r.status == ST_FAIL and "已存在" in r.message, r.message)
+        r = clone_repo(LOCAL, clwork, c_bare, "nope", "c_nope")
+        check("克隆: 分支不存在 -> 失败", r.status == ST_FAIL and r.message == "远端不存在该分支" and
+              not os.path.exists(os.path.join(clwork, "c_nope")), f"{r.message} {r.detail}")
+        r = clone_repo(LOCAL, clwork, os.path.join(tmp, "nothing.git"), "", "c_bad")
+        check("克隆: 地址错误 -> 失败", r.status == ST_FAIL and r.message, r.message)
+        tk_ = CancelToken()
+        tk_.cancel()
+        r = clone_repo(LOCAL, clwork, c_bare, "", "c_cancel", tk_)
+        check("克隆: 已取消", r.status == ST_CANCEL and not os.path.exists(os.path.join(clwork, "c_cancel")))
+        check("克隆后扫描可见", {x.name for x in scan_dir(clwork).repos} == {"c_src", "c_dev"})
+
+        out("\n== 目录列表 ==")
+        dl = normalize_dirs(["ssh://a@1.2.3.4:22/~/p", " ssh://a@1.2.3.4:22/~/p ", "", 3, work, work])
+        check("normalize_dirs: 去重去空", dl == ["ssh://a@1.2.3.4:22/~/p", work], repr(dl))
+        check("dir_label: 服务器 22 端口", dir_label("ssh://a@1.2.3.4:22/~/projects/wrcl") ==
+              ("wrcl", "1.2.3.4"), repr(dir_label("ssh://a@1.2.3.4:22/~/projects/wrcl")))
+        check("dir_label: 服务器其他端口", dir_label("ssh://a@1.2.3.4:2222/srv/x") == ("x", "1.2.3.4:2222"))
+        check("dir_label: 本机", dir_label(work) == (os.path.basename(work), "本机"))
+
         out("\n== CLI ==")
         rc = run_cli([work, "--only", "uptodate,behind", "--jobs", "2"])
         check("CLI 全部成功 -> 退出码 0", rc == 0, str(rc))
@@ -4061,6 +4515,13 @@ def run_selftest():
                 ns = argparse.Namespace(root=rwork.replace("\\", "/"), only="r_up,r_behind",
                                         merge=False, jobs=2, status=False)
                 check("远程 CLI 拉取 -> 退出码 0", _cli_main(ns, be, "ssh://selftest") == 0)
+
+                check("远程扫描: 返回 pwd 根目录", res.root and os.path.samefile(res.root, rwork), res.root)
+                r = clone_repo(be, res.root, b_up.replace("\\", "/"), "", "r_cloned")
+                check("远程: 克隆", r.status == ST_CLONED and
+                      read_branch(os.path.join(rwork, "r_cloned")) == "main", f"{r.status} {r.message}")
+                r = clone_repo(be, res.root, b_up.replace("\\", "/"), "", "r_cloned")
+                check("远程: 克隆目录已存在 -> 失败", r.status == ST_FAIL and "已存在" in r.message, r.message)
             finally:
                 be.close()
             try:
