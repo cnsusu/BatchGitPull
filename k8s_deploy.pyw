@@ -62,6 +62,9 @@ def app_dir():
     return d
 
 
+RECENT_DIRS_MAX = 30
+
+
 def config_path():
     return os.path.join(app_dir(), "config.json")
 
@@ -1725,11 +1728,8 @@ def run_gui(initial_dir=None):
             r1.pack(fill="x")
             ttk.Label(r1, text="清单目录").pack(side="left")
             self.dir_var = tk.StringVar()
-            self.dir_cb = ttk.Combobox(r1, textvariable=self.dir_var, values=self.cfg["recent_dirs"])
-            self.dir_cb.pack(side="left", fill="x", expand=True, padx=p)
-            self.dir_cb.bind("<<ComboboxSelected>>", lambda e: self.load_dir(self.dir_var.get()))
-            self.dir_cb.bind("<Return>", lambda e: self.load_dir(self.dir_var.get()))
-            ttk.Button(r1, text="浏览…", command=self.browse_dir).pack(side="left")
+            ttk.Entry(r1, textvariable=self.dir_var, state="readonly").pack(side="left", fill="x", expand=True, padx=p)
+            ttk.Button(r1, text="切换…", command=self.switch_dir).pack(side="left")
             ttk.Button(r1, text="重新加载", command=lambda: self.load_dir(self.dir_var.get())).pack(side="left", padx=(p, 0))
 
             r2 = ttk.Frame(tab)
@@ -1867,10 +1867,11 @@ def run_gui(initial_dir=None):
             self._fill_profiles()
 
         # ---------------------------------------------------- 目录与参数
-        def browse_dir(self):
-            d = filedialog.askdirectory(initialdir=self.dir or None, title="选择 k8s 清单目录（如 deploy/k8s）")
+        def switch_dir(self):
+            d = DirDialog(self).run()
+            save_config(self.cfg)
             if d:
-                self.load_dir(os.path.normpath(d))
+                self.load_dir(d)
 
         def state_key(self):
             return f"{os.path.normcase(os.path.abspath(self.dir))}|{self.profile['name'] if self.profile else ''}"
@@ -1883,8 +1884,7 @@ def run_gui(initial_dir=None):
             self.dir = os.path.normpath(os.path.abspath(d))
             self.dir_var.set(self.dir)
             rec = [x for x in self.cfg["recent_dirs"] if os.path.normcase(x) != os.path.normcase(self.dir)]
-            self.cfg["recent_dirs"] = [self.dir] + rec[:14]
-            self.dir_cb["values"] = self.cfg["recent_dirs"]
+            self.cfg["recent_dirs"] = [self.dir] + rec[:RECENT_DIRS_MAX - 1]
             self.mfiles = scan_dir(self.dir)
             if not self.mfiles:
                 self.log(f"{self.dir} 下没有 yaml 文件", "warn")
@@ -3092,6 +3092,76 @@ def run_gui(initial_dir=None):
 
         def ok(self):
             self.result = self.txt.get("1.0", "end-1c")
+            self.destroy()
+
+    class DirDialog(Dialog):
+        """清单目录列表：添加 / 删除 / 选中。增删即时写入 cfg，确定返回选中目录。"""
+
+        def __init__(self, app):
+            super().__init__(app, "切换清单目录")
+            self.dirs = app.cfg["recent_dirs"]
+            f = ttk.Frame(self.body)
+            f.pack(fill="both", expand=True)
+            self.lb = tk.Listbox(f, width=90, height=14, activestyle="none", exportselection=False,
+                                 font=("Microsoft YaHei UI", 9))
+            sb = ttk.Scrollbar(f, orient="vertical", command=self.lb.yview)
+            self.lb.configure(yscrollcommand=sb.set)
+            self.lb.pack(side="left", fill="both", expand=True)
+            sb.pack(side="left", fill="y")
+            side = ttk.Frame(f)
+            side.pack(side="left", fill="y", padx=(app.px(8), 0))
+            ttk.Button(side, text="添加…", command=self.add).pack(fill="x")
+            ttk.Button(side, text="删除", command=self.remove).pack(fill="x", pady=(app.px(4), 0))
+            self.lb.bind("<Double-Button-1>", lambda e: self.ok())
+            self.lb.bind("<Return>", lambda e: self.ok())
+            self.lb.bind("<Delete>", lambda e: self.remove())
+            self.bind("<Escape>", lambda e: self.destroy())
+            cur = os.path.normcase(app.dir) if app.dir else None
+            self.refill(next((i for i, x in enumerate(self.dirs) if os.path.normcase(x) == cur), 0))
+            self.buttons(("确定", self.ok), ("取消", self.destroy))
+            self.lb.focus_set()
+
+        def refill(self, sel=None):
+            self.lb.delete(0, "end")
+            for i, d in enumerate(self.dirs):
+                exists = os.path.isdir(d)
+                self.lb.insert("end", d if exists else f"{d}    （目录不存在）")
+                if not exists:
+                    self.lb.itemconfig(i, foreground="#999999")
+            if self.dirs and sel is not None:
+                sel = max(0, min(sel, len(self.dirs) - 1))
+                self.lb.selection_set(sel)
+                self.lb.activate(sel)
+                self.lb.see(sel)
+
+        def add(self):
+            d = filedialog.askdirectory(parent=self, initialdir=self.app.dir or None,
+                                        title="选择 k8s 清单目录（如 deploy/k8s）")
+            if not d:
+                return
+            d = os.path.normpath(os.path.abspath(d))
+            rest = [x for x in self.dirs if os.path.normcase(x) != os.path.normcase(d)]
+            self.dirs[:] = ([d] + rest)[:RECENT_DIRS_MAX]
+            self.refill(0)
+
+        def remove(self):
+            sel = self.lb.curselection()
+            if not sel:
+                return
+            i = sel[0]
+            del self.dirs[i]
+            self.refill(i)
+
+        def ok(self):
+            sel = self.lb.curselection()
+            if not sel:
+                messagebox.showinfo("切换清单目录", "请选择一个目录", parent=self)
+                return
+            d = self.dirs[sel[0]]
+            if not os.path.isdir(d):
+                messagebox.showerror("目录不存在", d, parent=self)
+                return
+            self.result = d
             self.destroy()
 
     class NamespaceDialog(Dialog):
