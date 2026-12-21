@@ -1568,7 +1568,7 @@ def run_gui(initial_dir=None):
 
         def buttons(self, *items):
             f = ttk.Frame(self.body)
-            f.pack(fill="x", pady=(self.app.px(8), 0))
+            f.pack(side="bottom", fill="x", pady=(self.app.px(8), 0))
             for text, cmd in reversed(items):
                 ttk.Button(f, text=text, command=cmd).pack(side="right", padx=self.app.px(3))
             return f
@@ -1580,9 +1580,6 @@ def run_gui(initial_dir=None):
             self.root.title("K8s 部署工具（Rancher）")
             self.scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
             self.cfg = load_config()
-            ui = self.cfg["ui"]
-            self.root.geometry(f"{self.px(ui.get('width', 1280))}x{self.px(ui.get('height', 820))}")
-            self.root.minsize(self.px(960), self.px(600))
             self.q = queue.Queue()
             self.api = None
             self.profile = None
@@ -1608,18 +1605,73 @@ def run_gui(initial_dir=None):
             return int(v * self.scale)
 
         def _setup_style(self):
+            ui = self.cfg["ui"]
+            # 保持单文件可移植，主题只使用 Tk 内置资源。
+            root = self.root
+            px = self.px
+            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+            limit_w, limit_h = sw - px(32), sh - px(100)
+            root.minsize(min(px(1040), limit_w), min(px(720), limit_h))
+            width = min(px(ui.get("width", 1520)), limit_w)
+            height = min(px(ui.get("height", 940)), limit_h)
+            root.geometry(f"{width}x{height}+{(sw-width)//2}+{max(0, (sh-height-px(50))//2)}")
+            compact = limit_h < px(760)
+            self.gap = px(10 if compact else 16)
+            ink, muted, line = "#182e49", "#506681", "#d6e0ec"
+            accent = "#315ac8"
+            root.configure(bg="#eff4f9")
             for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
-                try:
-                    tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=9)
-                except Exception:
-                    pass
-            style = ttk.Style(self.root)
-            if "vista" in style.theme_names():
-                style.theme_use("vista")
-            lh = tkfont.nametofont("TkDefaultFont").metrics("linespace")
-            style.configure("Treeview", rowheight=int(lh * 1.55))
-            style.configure("Prod.TLabel", foreground="#c00000", font=("Microsoft YaHei UI", 9, "bold"))
-            style.configure("Hint.TLabel", foreground="#666666")
+                tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
+            bold = ("Microsoft YaHei UI", 10, "bold")
+            style = ttk.Style(root)
+            style.theme_use("clam")
+            style.configure(".", background="#eff4f9", foreground=ink, font="TkDefaultFont",
+                            bordercolor=line, lightcolor=line, darkcolor=line, focuscolor=accent)
+            style.configure("TButton", width=-4, padding=(px(9), px(4 if compact else 7)),
+                            background="white", lightcolor="white", darkcolor="white")
+            style.configure("Primary.TButton", font=bold, foreground="white", background=accent,
+                            bordercolor=accent, lightcolor=accent, darkcolor=accent, focuscolor="white")
+            style.configure("Danger.TButton", foreground="#b42339")
+            for name, hover, down in (("TButton", "#e1edfc", "#cbdef6"),
+                                      ("Primary.TButton", "#224d85", "#15365d")):
+                colors = [("disabled", "#e6ecf3"), ("pressed", down), ("active", hover)]
+                style.map(name, background=colors, lightcolor=colors, darkcolor=colors,
+                          foreground=[("disabled", "#8393a8")])
+            for name in ("TEntry", "TCombobox", "TSpinbox"):
+                style.configure(name, padding=px(4 if compact else 6), fieldbackground="white")
+                style.map(name, bordercolor=[("focus", accent)], fieldbackground=[
+                    ("disabled", "#e6ecf3"), ("readonly", "white")])
+            style.configure("TLabelframe", padding=px(5 if compact else 10))
+            style.configure("TLabelframe.Label", font=bold)
+            style.configure("Section.TLabel", font=bold, padding=(0, px(3)))
+            style.configure("Hint.TLabel", foreground=muted)
+            style.configure("Treeview", rowheight=px(30 if compact else 37), background="white",
+                            fieldbackground="white", font=("Microsoft YaHei UI", 10 if compact else 11))
+            style.configure("Treeview.Heading", background="#dfe9f5", font=bold, relief="flat",
+                            padding=(px(3), px(4 if compact else 8)))
+            style.map("Treeview", background=[("selected", "#cce3ff")],
+                      foreground=[("selected", "#103e75")])
+            style.configure("Sash", sashthickness=px(8), gripcount=0)
+            style.configure("TScrollbar", background="#c7d5e5", troughcolor="#edf2f8",
+                            arrowsize=px(13), arrowcolor=muted)
+            root.option_add("*Text.background", "#ffffff")
+            root.option_add("*Text.foreground", ink)
+            root.option_add("*Text.borderWidth", 0)
+            root.option_add("*Text.padX", px(10))
+            root.option_add("*Text.padY", px(7))
+
+            header = tk.Frame(root, bg="#142b49", padx=self.gap, pady=px(6 if compact else 13))
+            header.pack(fill="x")
+            tk.Label(header, text="K8s", fg="white", bg=accent, font=("Segoe UI", 11, "bold"),
+                     padx=px(8), pady=px(3)).pack(side="left")
+            tk.Label(header, text="集群部署", bg="#142b49", fg="white",
+                     font=("Microsoft YaHei UI", 15, "bold")).pack(side="left", padx=px(10))
+            tk.Label(header, text="Rancher    /    Kubernetes", bg="#142b49", fg="#c1d6ef",
+                     font="TkDefaultFont").pack(side="right")
+            style.configure("Prod.TLabel", foreground="#ba1933", font=bold)
+            style.configure("TNotebook.Tab", font=bold, padding=(px(16), px(6)))
+            style.map("TNotebook.Tab", background=[("selected", accent)],
+                      foreground=[("selected", "white")])
 
         # ---------------------------------------------------- 线程/队列
         def post(self, fn, *args):
@@ -1657,7 +1709,7 @@ def run_gui(initial_dir=None):
 
         # ---------------------------------------------------- 布局
         def _build(self):
-            p = self.px(6)
+            p = self.gap
             top = ttk.Frame(self.root, padding=(p, p, p, 0))
             top.pack(fill="x")
             ttk.Label(top, text="环境").pack(side="left")
@@ -1667,15 +1719,15 @@ def run_gui(initial_dir=None):
             self.prof_cb.bind("<<ComboboxSelected>>", lambda e: self.select_profile(self.prof_var.get()))
             ttk.Button(top, text="环境管理…", command=self.manage_profiles).pack(side="left", padx=2)
             self.cluster_lbl = ttk.Label(top, text="未配置环境", style="Hint.TLabel")
-            self.cluster_lbl.pack(side="left", padx=p * 2)
             ttk.Button(top, text="刷新", command=self.refresh_namespaces).pack(side="right")
             self.ns_var = tk.StringVar()
-            self.ns_cb = ttk.Combobox(top, textvariable=self.ns_var, width=22)
+            self.ns_cb = ttk.Combobox(top, textvariable=self.ns_var, width=20)
             self.ns_cb.pack(side="right", padx=2)
             self.ns_cb.bind("<<ComboboxSelected>>", lambda e: self.on_ns_change())
             self.ns_cb.bind("<Return>", lambda e: self.on_ns_change())
             ttk.Label(top, text="命名空间").pack(side="right", padx=(0, 2))
 
+            self.cluster_lbl.pack(side="left", padx=p, fill="x", expand=True)
             self.nb = ttk.Notebook(self.root)
             self.nb.pack(fill="both", expand=True, padx=p, pady=p)
             self._build_deploy()
@@ -1685,30 +1737,30 @@ def run_gui(initial_dir=None):
 
         def _tree(self, parent, cols, show="headings", height=6, select="browse"):
             f = ttk.Frame(parent)
-            t = ttk.Treeview(f, columns=[c[0] for c in cols], show=show, height=height, selectmode=select)
+            t = ttk.Treeview(f, columns=[c[0] for c in cols if c[0] != "#0"], show=show, height=height, selectmode=select)
             for cid, text, w in cols:
                 if cid == "#0":
                     t.heading("#0", text=text)
-                    t.column("#0", width=self.px(w), stretch=True)
+                    t.column("#0", width=self.px(w), stretch=w > 100)
                 else:
                     t.heading(cid, text=text)
                     t.column(cid, width=self.px(w), stretch=w > 150)
             sb = ttk.Scrollbar(f, orient="vertical", command=t.yview)
             t.configure(yscrollcommand=sb.set)
-            t.pack(side="left", fill="both", expand=True)
             sb.pack(side="right", fill="y")
+            t.pack(side="left", fill="both", expand=True)
             return f, t
 
         def _logbox(self, parent, height=10):
             f = ttk.Frame(parent)
-            t = tk.Text(f, height=height, wrap="word", font=("Consolas", 10), state="disabled")
+            t = tk.Text(f, height=height, wrap="word", spacing3=self.px(3), font=("Consolas", 11), state="disabled")
             sb = ttk.Scrollbar(f, orient="vertical", command=t.yview)
             t.configure(yscrollcommand=sb.set)
             t.pack(side="left", fill="both", expand=True)
             sb.pack(side="right", fill="y")
             for tag, color in (("err", "#c00000"), ("ok", "#107010"), ("warn", "#b05a00"), ("info", "#1f4e9c"), ("dim", "#777777")):
                 t.tag_configure(tag, foreground=color)
-            t.tag_configure("head", foreground="#000000", font=("Consolas", 10, "bold"))
+            t.tag_configure("head", foreground="#000000", font=("Consolas", 11, "bold"))
             return f, t
 
         def _append(self, box, msg, tag=""):
@@ -1721,7 +1773,7 @@ def run_gui(initial_dir=None):
             self._append(self.log_box, msg, tag)
 
         def _build_deploy(self):
-            p = self.px(6)
+            p = self.px(8)
             tab = ttk.Frame(self.nb, padding=p)
             self.nb.add(tab, text="  部署  ")
             r1 = ttk.Frame(tab)
@@ -1736,8 +1788,8 @@ def run_gui(initial_dir=None):
             r2.pack(fill="x", pady=(p, 0))
             ttk.Label(r2, text="方式").pack(side="left")
             self.mode = tk.StringVar(value="full")
-            ttk.Radiobutton(r2, text="完整部署（apply 勾选的全部清单）", variable=self.mode, value="full").pack(side="left", padx=p)
-            ttk.Radiobutton(r2, text="仅更新镜像（只改已有工作负载的镜像）", variable=self.mode, value="image").pack(side="left")
+            ttk.Radiobutton(r2, text="完整部署（勾选的清单）", variable=self.mode, value="full").pack(side="left", padx=p)
+            ttk.Radiobutton(r2, text="仅更新已有工作负载的镜像", variable=self.mode, value="image").pack(side="left")
             self.restart_var = tk.BooleanVar(value=True)
             ttk.Checkbutton(r2, text="ConfigMap/Secret 变化后自动滚动重启", variable=self.restart_var).pack(side="left", padx=p * 2)
             ttk.Label(r2, text="监视超时(秒)").pack(side="left")
@@ -1751,27 +1803,30 @@ def run_gui(initial_dir=None):
 
             left = ttk.Frame(hp)
             hp.add(left, weight=1)
-            ttk.Label(left, text="清单文件（点击勾选）").pack(anchor="w")
-            f, self.file_tree = self._tree(left, [("#0", "", 26), ("file", "文件", 170), ("docs", "资源", 160)],
-                                           show="tree headings", height=6)
-            f.pack(fill="both", expand=True)
+            left.columnconfigure(0, weight=1)
+            left.rowconfigure(1, weight=1, uniform="lists")
+            left.rowconfigure(3, weight=1, uniform="lists")
+            ttk.Label(left, text="清单文件（点击勾选）", style="Section.TLabel").grid(row=0, sticky="w")
+            f, self.file_tree = self._tree(left, [("#0", "", 48), ("file", "文件", 170), ("docs", "资源", 160)],
+                                           show="tree headings", height=2)
+            f.grid(row=1, sticky="nsew")
             self.file_tree.bind("<Button-1>", self.on_file_click)
-            ttk.Label(left, text="将部署的资源").pack(anchor="w", pady=(p, 0))
-            f, self.res_tree = self._tree(left, [("kind", "类型", 120), ("name", "名称", 150), ("state", "线上", 70)], height=8)
-            f.pack(fill="both", expand=True)
+            ttk.Label(left, text="将部署的资源", style="Section.TLabel").grid(row=2, sticky="w", pady=(p, 0))
+            f, self.res_tree = self._tree(left, [("kind", "类型", 120), ("name", "名称", 155), ("state", "线上", 70)], height=2)
+            f.grid(row=3, sticky="nsew")
 
             right = ttk.Frame(hp)
             hp.add(right, weight=3)
+            ttk.Label(right, text="双击修改参数     蓝色 · 已改动     红色 · 必填     黄色底 · 与线上不同",
+                      style="Hint.TLabel").pack(anchor="w", pady=(0, 4))
             bar = ttk.Frame(right)
             bar.pack(fill="x")
-            ttk.Label(bar, text="参数（双击修改；蓝色=已改动，红色=必须填写，黄色底=与线上不同）").pack(side="left")
             for text, cmd in (("预览 YAML", self.preview_yaml), ("恢复清单值", self.reset_selected),
                               ("所选填入线上值", self.fill_live_selected), ("占位符全部填线上值", self.fill_live_placeholders),
                               ("读取线上值", self.fetch_live)):
                 ttk.Button(bar, text=text, command=cmd).pack(side="right", padx=1)
-            f, self.ptree = self._tree(right, [("#0", "参数", 260), ("val", "本次值", 230), ("file", "清单值", 160),
-                                              ("live", "线上值", 160)], show="tree headings", height=12, select="extended")
-            f.pack(fill="both", expand=True, pady=(2, 0))
+            f, self.ptree = self._tree(right, [("#0", "参数", 260), ("val", "本次值", 170), ("file", "清单值", 160),
+                                              ("live", "线上值", 160)], show="tree headings", height=4, select="extended")
             self.ptree.tag_configure("need", foreground="#c00000")
             self.ptree.tag_configure("changed", foreground="#1f4ec8")
             self.ptree.tag_configure("differ", background="#fff3c4")
@@ -1779,7 +1834,8 @@ def run_gui(initial_dir=None):
             self.ptree.bind("<Double-1>", lambda e: self.edit_param())
             self.ptree.bind("<<TreeviewSelect>>", self.on_param_select)
             self.pdesc = ttk.Label(right, text="", style="Hint.TLabel", wraplength=self.px(760), justify="left")
-            self.pdesc.pack(fill="x", pady=(2, 0))
+            self.pdesc.pack(side="bottom", fill="x", pady=(2, 0))
+            f.pack(fill="both", expand=True, pady=(2, 0))
 
             bottom = ttk.Frame(vp)
             vp.add(bottom, weight=2)
@@ -1787,12 +1843,12 @@ def run_gui(initial_dir=None):
             bb.pack(fill="x", pady=(p, 2))
             self.btn_check = ttk.Button(bb, text="检查（不改集群）", command=lambda: self.start_deploy(False))
             self.btn_check.pack(side="left")
-            self.btn_deploy = ttk.Button(bb, text="部署", command=lambda: self.start_deploy(True))
+            self.btn_deploy = ttk.Button(bb, text="部署", style="Primary.TButton", command=lambda: self.start_deploy(True))
             self.btn_deploy.pack(side="left", padx=p)
             self.btn_stop = ttk.Button(bb, text="停止监视", command=self.cancel.set, state="disabled")
             self.btn_stop.pack(side="left")
             ttk.Button(bb, text="清空日志", command=lambda: self._clear(self.log_box)).pack(side="right")
-            f, self.log_box = self._logbox(bottom, 10)
+            f, self.log_box = self._logbox(bottom, 4)
             f.pack(fill="both", expand=True)
 
         def _clear(self, box):
@@ -1811,7 +1867,7 @@ def run_gui(initial_dir=None):
                 self.select_profile(names[0])
             else:
                 self.prof_var.set("")
-                self.cluster_lbl.configure(text="尚未配置环境：点「环境管理…」添加 Rancher 地址和 API Key", style="Hint.TLabel")
+                self.cluster_lbl.configure(text="请在环境管理中添加 Rancher 地址和 API Key", style="Hint.TLabel")
 
         def get_profile(self, name):
             return next((p for p in self.cfg["profiles"] if p["name"] == name), None)
@@ -1831,7 +1887,7 @@ def run_gui(initial_dir=None):
             self.api = KubeApi(prof["server"], token, prof.get("cluster_id", ""), not prof.get("insecure")) if token else None
             label = f"集群：{prof.get('cluster_name') or prof.get('cluster_id') or '(直连)'}"
             if prof.get("prod"):
-                label += "   【生产环境】"
+                label = "【生产环境】 " + label
             self.cluster_lbl.configure(text=label, style="Prod.TLabel" if prof.get("prod") else "TLabel")
             self.live = {}
             self.refresh_namespaces()
@@ -2236,17 +2292,17 @@ def run_gui(initial_dir=None):
             vp = ttk.PanedWindow(tab, orient="vertical")
             vp.pack(fill="both", expand=True, pady=(p, 0))
             f, self.wl_tree = self._tree(vp, [("kind", "类型", 90), ("name", "名称", 200), ("ready", "就绪", 70),
-                                             ("images", "镜像", 420), ("updated", "更新时间", 110)], height=8)
+                                             ("images", "镜像", 420), ("updated", "更新时间", 110)], height=4)
             vp.add(f, weight=2)
             self.wl_tree.bind("<<TreeviewSelect>>", lambda e: self.wl_pods())
             mid = ttk.Frame(vp)
             vp.add(mid, weight=2)
             f, self.pod_tree = self._tree(mid, [("name", "Pod", 280), ("status", "状态", 150), ("ready", "就绪", 60),
-                                               ("restarts", "重启", 60), ("node", "节点", 140), ("age", "存活", 70)], height=5)
-            f.pack(fill="both", expand=True)
+                                               ("restarts", "重启", 60), ("node", "节点", 140), ("age", "存活", 70)], height=3)
             self.pod_tree.bind("<<TreeviewSelect>>", lambda e: self.wl_pod_selected())
             lb = ttk.Frame(mid)
-            lb.pack(fill="x", pady=(p, 0))
+            lb.pack(side="bottom", fill="x", pady=(p, 0))
+            f.pack(fill="both", expand=True)
             ttk.Label(lb, text="容器").pack(side="left")
             self.ct_var = tk.StringVar()
             self.ct_cb = ttk.Combobox(lb, textvariable=self.ct_var, state="readonly", width=24)
@@ -2258,7 +2314,7 @@ def run_gui(initial_dir=None):
             ttk.Checkbutton(lb, text="上一次运行（崩溃前）", variable=self.prev_var).pack(side="left")
             ttk.Button(lb, text="查看日志", command=self.wl_logs).pack(side="left", padx=p)
             ttk.Button(lb, text="清空", command=lambda: self._clear(self.wl_log)).pack(side="right")
-            f, self.wl_log = self._logbox(vp, 10)
+            f, self.wl_log = self._logbox(vp, 5)
             vp.add(f, weight=3)
 
         def on_tab(self, _e=None):
@@ -2503,19 +2559,19 @@ def run_gui(initial_dir=None):
             self.cfg_title.pack(anchor="w")
             f, self.key_tree = self._tree(right, [("key", "键", 200), ("val", "值", 340), ("note", "状态", 120)],
                                           height=14, select="extended")
-            f.pack(fill="both", expand=True, pady=(2, 0))
             self.key_tree.tag_configure("dirty", foreground="#1f4ec8")
             self.key_tree.tag_configure("missing", foreground="#c00000")
             self.key_tree.bind("<Double-1>", lambda e: self.cfg_edit_key())
             kb = ttk.Frame(right)
-            kb.pack(fill="x", pady=(p, 0))
-            for text, cmd in (("添加/修改键…", self.cfg_edit_key), ("删除键", self.cfg_del_key),
-                              ("批量导入（KEY=VALUE）…", self.cfg_import)):
+            kb.pack(side="bottom", fill="x", pady=(p, 0))
+            for text, cmd in (("添加或修改键…", self.cfg_edit_key), ("删除键", self.cfg_del_key),
+                              ("批量导入…", self.cfg_import)):
                 ttk.Button(kb, text=text, command=cmd).pack(side="left", padx=(0, p))
-            ttk.Button(kb, text="保存到集群", command=self.cfg_save).pack(side="right")
+            ttk.Button(kb, text="保存到集群", style="Primary.TButton", command=self.cfg_save).pack(side="right")
             ttk.Button(kb, text="放弃修改", command=self.cfg_load).pack(side="right", padx=p)
-            ttk.Label(right, style="Hint.TLabel", wraplength=self.px(600), justify="left",
-                      text="Secret 的值只发送到集群，不会保存在本机。修改后引用它的 Pod 需要滚动重启才生效（保存时会询问）。").pack(anchor="w", pady=(p, 0))
+            ttk.Label(right, style="Hint.TLabel", wraplength=self.px(450), justify="left",
+                      text="Secret 的值只发送到集群，不会保存在本机。修改后引用它的 Pod 需要滚动重启才生效（保存时会询问）。").pack(side="bottom", anchor="w", pady=(p, 0))
+            f.pack(fill="both", expand=True, pady=(2, 0))
 
         def manifest_refs(self):
             if not self.dir or not self.checked:
@@ -3077,7 +3133,10 @@ def run_gui(initial_dir=None):
             self.editable = editable
             f = ttk.Frame(self.body)
             f.pack(fill="both", expand=True)
-            self.txt = tk.Text(f, width=110, height=36, font=("Consolas", 10), wrap="none", undo=True)
+            self.txt = tk.Text(f, width=110, height=min(36, max(16, int(app.root.winfo_height() / app.scale / 16) - 8)), font=("Consolas", 10), wrap="none", undo=True)
+            xs = ttk.Scrollbar(f, orient="horizontal", command=self.txt.xview)
+            xs.pack(side="bottom", fill="x")
+            self.txt.configure(xscrollcommand=xs.set)
             sb = ttk.Scrollbar(f, orient="vertical", command=self.txt.yview)
             self.txt.configure(yscrollcommand=sb.set)
             self.txt.pack(side="left", fill="both", expand=True)

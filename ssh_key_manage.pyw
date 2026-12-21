@@ -720,7 +720,7 @@ def fmt_time(ts):
 
 class App:
     COLS = (("ip", "IP", 140), ("port", "端口", 60), ("user", "用户", 90), ("alias", "别名（ssh 名称）", 150),
-            ("status", "状态", 80), ("checked", "最后检测", 90), ("message", "说明", 360))
+            ("status", "状态", 80), ("checked", "最后检测", 130), ("message", "说明", 360))
 
     def __init__(self):
         set_dpi_awareness()
@@ -728,15 +728,13 @@ class App:
         self.root.title("SSH 免密登录管理")
         self.scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
         self.store = Store()
-        w = int(self.store.ui.get("width") or 1080)
-        hgt = int(self.store.ui.get("height") or 640)
-        self.root.geometry(f"{self.px(max(800, w))}x{self.px(max(480, hgt))}")
-        self.root.minsize(self.px(800), self.px(480))
+        w = int(self.store.ui.get("width") or 1360)
+        hgt = int(self.store.ui.get("height") or 860)
         self.events = queue.Queue()
         self.busy = False
         self.running = set()
         self.hostkey_pending = []    # [(ip, 新指纹, 密码)]：本批结束后统一询问是否清除旧指纹重试
-        self._setup_style()
+        self._setup_style(w, hgt)
         self._build()
         self.refresh()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -746,66 +744,127 @@ class App:
     def px(self, v):
         return int(v * self.scale)
 
-    def _setup_style(self):
+    def _setup_style(self, w, hgt):
+        # 保持单文件可移植，主题只使用 Tk 内置资源。
+        root = self.root
+        px = self.px
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        limit_w, limit_h = sw - px(32), sh - px(100)
+        root.minsize(min(px(980), limit_w), min(px(710), limit_h))
+        width = min(px(w), limit_w)
+        height = min(px(hgt), limit_h)
+        root.geometry(f"{width}x{height}+{(sw-width)//2}+{max(0, (sh-height-px(50))//2)}")
+        compact = limit_h < px(760)
+        self.gap = px(10 if compact else 16)
+        ink, muted, line = "#182e49", "#506681", "#d6e0ec"
+        accent = "#087d79"
+        root.configure(bg="#eff4f9")
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
-            try:
-                tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=9)
-            except Exception:
-                pass
-        style = ttk.Style(self.root)
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
-        lh = tkfont.nametofont("TkDefaultFont").metrics("linespace")
-        style.configure("Treeview", rowheight=int(lh * 1.6))
+            tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
+        bold = ("Microsoft YaHei UI", 10, "bold")
+        style = ttk.Style(root)
+        style.theme_use("clam")
+        style.configure(".", background="#eff4f9", foreground=ink, font="TkDefaultFont",
+                        bordercolor=line, lightcolor=line, darkcolor=line, focuscolor=accent)
+        style.configure("TButton", width=-4, padding=(px(9), px(4 if compact else 7)),
+                        background="white", lightcolor="white", darkcolor="white")
+        style.configure("Primary.TButton", font=bold, foreground="white", background=accent,
+                        bordercolor=accent, lightcolor=accent, darkcolor=accent, focuscolor="white")
+        style.configure("Danger.TButton", foreground="#b42339")
+        for name, hover, down in (("TButton", "#e1edfc", "#cbdef6"),
+                                  ("Primary.TButton", "#224d85", "#15365d")):
+            colors = [("disabled", "#e6ecf3"), ("pressed", down), ("active", hover)]
+            style.map(name, background=colors, lightcolor=colors, darkcolor=colors,
+                      foreground=[("disabled", "#8393a8")])
+        for name in ("TEntry", "TCombobox", "TSpinbox"):
+            style.configure(name, padding=px(4 if compact else 6), fieldbackground="white")
+            style.map(name, bordercolor=[("focus", accent)], fieldbackground=[
+                ("disabled", "#e6ecf3"), ("readonly", "white")])
+        style.configure("TLabelframe", padding=px(5 if compact else 10))
+        style.configure("TLabelframe.Label", font=bold)
+        style.configure("Section.TLabel", font=bold, padding=(0, px(3)))
+        style.configure("Hint.TLabel", foreground=muted)
+        style.configure("Treeview", rowheight=px(30 if compact else 37), background="white",
+                        fieldbackground="white", font=("Microsoft YaHei UI", 10 if compact else 11))
+        style.configure("Treeview.Heading", background="#dfe9f5", font=bold, relief="flat",
+                        padding=(px(3), px(4 if compact else 8)))
+        style.map("Treeview", background=[("selected", "#cce3ff")],
+                  foreground=[("selected", "#103e75")])
+        style.configure("Sash", sashthickness=px(8), gripcount=0)
+        style.configure("TScrollbar", background="#c7d5e5", troughcolor="#edf2f8",
+                        arrowsize=px(13), arrowcolor=muted)
+        root.option_add("*Text.background", "#ffffff")
+        root.option_add("*Text.foreground", ink)
+        root.option_add("*Text.borderWidth", 0)
+        root.option_add("*Text.padX", px(10))
+        root.option_add("*Text.padY", px(7))
+
+        header = tk.Frame(root, bg="#142b49", padx=self.gap, pady=px(6 if compact else 13))
+        header.pack(fill="x")
+        tk.Label(header, text="SSH", fg="white", bg=accent, font=("Segoe UI", 11, "bold"),
+                 padx=px(8), pady=px(3)).pack(side="left")
+        tk.Label(header, text="免密登录管理", bg="#142b49", fg="white",
+                 font=("Microsoft YaHei UI", 15, "bold")).pack(side="left", padx=px(10))
+        tk.Label(header, text="同一 IP 可按端口分别保存    /    密码不会保存", bg="#142b49", fg="#c1d6ef",
+                 font="TkDefaultFont").pack(side="right")
 
     def _build(self):
-        pad = self.px(6)
-        form = ttk.LabelFrame(self.root, text="服务器信息（同一 IP 可按不同端口分别保存；密码不会保存）")
+        pad = self.gap
+        form = ttk.LabelFrame(self.root, text="服务器信息")
         form.pack(fill="x", padx=pad, pady=(pad, 0))
         self.v_ip, self.v_port = tk.StringVar(), tk.StringVar(value="22")
         self.v_user, self.v_alias, self.v_pw = tk.StringVar(value="root"), tk.StringVar(), tk.StringVar()
         fields = (("IP", self.v_ip, 18, {}), ("端口", self.v_port, 6, {}), ("用户", self.v_user, 12, {}),
                   ("别名(可空)", self.v_alias, 16, {}), ("密码", self.v_pw, 18, {"show": "●"}))
         for i, (label, var, width, kw) in enumerate(fields):
-            ttk.Label(form, text=label).grid(row=0, column=i * 2, padx=(pad, 2), pady=pad, sticky="e")
-            e = ttk.Entry(form, textvariable=var, width=width, **kw)
-            e.grid(row=0, column=i * 2 + 1, pady=pad, sticky="w")
+            form.columnconfigure(i, weight=width)
+            ttk.Label(form, text=label).grid(row=0, column=i, padx=6, sticky="w")
+            e = ttk.Entry(form, textvariable=var, width=5, **kw)
+            e.grid(row=1, column=i, padx=6, pady=(4, 8), sticky="ew")
             if label == "IP":
                 self.e_ip = e
             if label == "密码":
                 e.bind("<Return>", lambda _e: self.save_and_deploy())
         btns = ttk.Frame(form)
-        btns.grid(row=1, column=0, columnspan=10, sticky="w", padx=pad, pady=(0, pad))
-        self.b_deploy = ttk.Button(btns, text="保存并配置免密", command=self.save_and_deploy)
+        btns.grid(row=2, column=0, columnspan=5, sticky="ew", padx=6)
+        self.b_deploy = ttk.Button(btns, text="保存并配置免密", style="Primary.TButton", command=self.save_and_deploy)
         self.b_deploy.pack(side="left")
         self.b_save = ttk.Button(btns, text="仅保存", command=self.save_only)
         self.b_save.pack(side="left", padx=(pad, 0))
         ttk.Button(btns, text="清空表单", command=self.clear_form).pack(side="left", padx=(pad, 0))
-        ttk.Label(btns, text="提示：别名留空则用 IP；多台服务器密码相同时，可多选后点下方「部署选中」一次完成。",
+        ttk.Label(btns, text="别名留空时使用 IP。密码相同的服务器可多选后批量部署。",
                   foreground="#666").pack(side="left", padx=(pad * 2, 0))
 
         bar = ttk.Frame(self.root)
         bar.pack(fill="x", padx=pad, pady=(pad, 0))
+        maintenance = ttk.Frame(self.root)
+        maintenance.pack(side="bottom", fill="x", padx=pad, pady=(0, pad))
+        ttk.Label(maintenance, text="维护选中服务器", style="Section.TLabel").pack(side="left", padx=(0, pad))
         self.action_buttons = []
         for text, cmd in (("部署选中（用上方密码）", self.deploy_selected), ("检测选中", self.check_selected),
                           ("全部检测", self.check_all), ("打开终端连接", self.open_terminal),
                           ("复制 ssh 命令", self.copy_cmd), ("清除旧指纹", self.clear_fingerprint),
                           ("从服务器移除公钥", self.remove_selected), ("删除记录", self.delete_selected)):
-            b = ttk.Button(bar, text=text, command=cmd)
+            destructive = cmd in (self.clear_fingerprint, self.remove_selected, self.delete_selected)
+            b = ttk.Button(maintenance if destructive else bar, text=text, command=cmd,
+                           style="Danger.TButton" if destructive else "TButton")
             b.pack(side="left", padx=(0, pad))
             self.action_buttons.append(b)
 
+        self.status = tk.StringVar()
+        ttk.Label(self.root, textvariable=self.status, style="Hint.TLabel").pack(
+            side="bottom", fill="x", padx=pad, pady=(0, 4))
         mid = ttk.PanedWindow(self.root, orient="vertical")
         mid.pack(fill="both", expand=True, padx=pad, pady=pad)
         tf = ttk.Frame(mid)
-        self.tree = ttk.Treeview(tf, columns=[c[0] for c in self.COLS], show="headings", selectmode="extended")
+        self.tree = ttk.Treeview(tf, height=4, columns=[c[0] for c in self.COLS], show="headings", selectmode="extended")
         for key, title, width in self.COLS:
             self.tree.heading(key, text=title)
             self.tree.column(key, width=self.px(width), stretch=(key == "message"), anchor="w")
         sb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
         self.tree.tag_configure("ok", foreground="#1a7f37")
         self.tree.tag_configure("bad", foreground="#cf222e")
         self.tree.tag_configure("run", foreground="#0969da")
@@ -815,15 +874,13 @@ class App:
         mid.add(tf, weight=3)
 
         lf = ttk.LabelFrame(mid, text="日志")
-        self.log_text = tk.Text(lf, height=8, wrap="word", font=("Consolas", 10), state="disabled")
+        self.log_text = tk.Text(lf, height=4, wrap="word", spacing3=self.px(3), font=("Consolas", 11), state="disabled")
         lsb = ttk.Scrollbar(lf, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=lsb.set)
         self.log_text.pack(side="left", fill="both", expand=True)
         lsb.pack(side="right", fill="y")
         mid.add(lf, weight=1)
 
-        self.status = tk.StringVar()
-        ttk.Label(self.root, textvariable=self.status, anchor="w", foreground="#555").pack(fill="x", padx=pad, pady=(0, pad))
 
     # ---- 工具方法 ----
     def _show_env(self):

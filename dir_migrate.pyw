@@ -1061,12 +1061,14 @@ class App(object):
         self.ctx = None
         self.profiles = []
         root.title(APP_TITLE)
-        root.geometry("980x700")
-        root.minsize(820, 560)
-        pad = {"padx": 6, "pady": 3}
+        self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        self._setup_style()
+        pad = {"padx": self.px(8), "pady": self.px(3)}
+        short = root.winfo_screenheight() < self.px(700)
+        outer = {"padx": self.gap, "pady": self.px(2 if short else 5)}
 
         top = ttk.Frame(root)
-        top.pack(fill="x", **pad)
+        top.pack(fill="x", **outer)
         if is_admin():
             ttk.Label(top, text="✔ 已以管理员身份运行", foreground="#2e7d32").pack(side="left")
         else:
@@ -1075,7 +1077,7 @@ class App(object):
         ttk.Button(top, text="操作说明", command=self.show_help).pack(side="right")
 
         form = ttk.LabelFrame(root, text="迁移设置")
-        form.pack(fill="x", **pad)
+        form.pack(fill="x", **outer)
         form.columnconfigure(1, weight=1)
         ttk.Label(form, text="选择用户：").grid(row=0, column=0, sticky="e", **pad)
         self.cb_profile = ttk.Combobox(form, state="readonly")
@@ -1090,32 +1092,37 @@ class App(object):
         ttk.Entry(form, textvariable=self.var_dst).grid(row=2, column=1, sticky="we", **pad)
         ttk.Button(form, text="浏览…", command=self.browse_dst).grid(row=2, column=2, **pad)
         btns = ttk.Frame(form)
-        btns.grid(row=3, column=0, columnspan=3, sticky="w", **pad)
+        btns.grid(row=3, column=0, columnspan=3, sticky="ew", **pad)
         self.btn_check = ttk.Button(btns, text="检查", command=self.on_check)
         self.btn_check.pack(side="left", padx=4)
-        self.btn_go = ttk.Button(btns, text="开始迁移", command=self.on_migrate)
+        self.btn_go = ttk.Button(btns, text="开始迁移", style="Primary.TButton", command=self.on_migrate)
         self.btn_go.pack(side="left", padx=4)
         self.btn_stop = ttk.Button(btns, text="停止", command=self.on_stop, state="disabled")
         self.btn_stop.pack(side="left", padx=4)
 
-        pf = ttk.Frame(root)
-        pf.pack(fill="x", **pad)
+        if short:
+            pf = ttk.Frame(btns)
+            pf.pack(side="left", fill="x", expand=True, padx=self.gap)
+        else:
+            pf = ttk.Frame(root)
+            pf.pack(fill="x", **outer)
         self.pbar = ttk.Progressbar(pf, mode="determinate", maximum=1000)
         self.pbar.pack(fill="x")
         self.var_status = tk.StringVar(value="就绪")
         ttk.Label(pf, textvariable=self.var_status).pack(anchor="w")
 
-        rf = ttk.LabelFrame(root, text="迁移记录")
-        rf.pack(fill="both", expand=False, **pad)
+        panes = ttk.PanedWindow(root, orient="vertical")
+        panes.pack(fill="both", expand=True, **outer)
+        rf = ttk.LabelFrame(panes, text="迁移记录")
+        panes.add(rf, weight=3)
         cols = ("time", "src", "dst", "state", "backup")
-        self.tree = ttk.Treeview(rf, columns=cols, show="headings", height=5, selectmode="browse")
+        self.tree = ttk.Treeview(rf, columns=cols, show="headings", height=2, selectmode="browse")
         for c, t, w in zip(cols, ("时间", "原目录", "新位置", "状态", "旧备份 / 待删除"), (130, 190, 190, 170, 260)):
             self.tree.heading(c, text=t)
-            self.tree.column(c, width=w, anchor="w")
-        self.tree.pack(fill="x", padx=4, pady=2)
+            self.tree.column(c, width=self.px(w), anchor="w")
         rb = ttk.Frame(rf)
-        rb.pack(fill="x", padx=4, pady=2)
-        self.btn_cleanup = ttk.Button(rb, text="删除旧备份 / 未完成副本", command=self.on_cleanup)
+        rb.pack(side="bottom", fill="x", padx=4, pady=(6, 0))
+        self.btn_cleanup = ttk.Button(rb, text="删除旧备份 / 未完成副本", style="Danger.TButton", command=self.on_cleanup)
         self.btn_cleanup.pack(side="left", padx=4)
         self.btn_restore = ttk.Button(rb, text="还原到原位置", command=self.on_restore)
         self.btn_restore.pack(side="left", padx=4)
@@ -1123,9 +1130,13 @@ class App(object):
         self.btn_recover.pack(side="left", padx=4)
         ttk.Button(rb, text="打开日志目录", command=lambda: os.startfile(home_dir())).pack(side="right", padx=4)
 
-        lf = ttk.LabelFrame(root, text="日志")
-        lf.pack(fill="both", expand=True, **pad)
-        self.txt = tk.Text(lf, height=10, wrap="word")
+        scroll = ttk.Scrollbar(rf, command=self.tree.yview)
+        scroll.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(fill="both", expand=True)
+        lf = ttk.LabelFrame(panes, text="操作日志")
+        panes.add(lf, weight=2)
+        self.txt = tk.Text(lf, height=3, wrap="word", spacing3=self.px(3))
         sb = ttk.Scrollbar(lf, command=self.txt.yview)
         self.txt.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
@@ -1137,6 +1148,77 @@ class App(object):
         self.set_busy(False)
         root.after(100, self.poll)
         root.after(300, self.warn_interrupted)
+
+    def px(self, v):
+        return int(v * self.scale)
+
+    def _setup_style(self):
+        from tkinter import font as tkfont
+        tk, ttk = self.tk, self.ttk
+        # 保持单文件可移植，主题只使用 Tk 内置资源。
+        root = self.root
+        px = self.px
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        limit_w, limit_h = sw - px(32), sh - px(100)
+        root.minsize(min(px(880), limit_w), min(px(730), limit_h))
+        width = min(px(1260), limit_w)
+        height = min(px(900), limit_h)
+        root.geometry(f"{width}x{height}+{(sw-width)//2}+{max(0, (sh-height-px(50))//2)}")
+        compact = limit_h < px(760)
+        self.gap = px(10 if compact else 16)
+        ink, muted, line = "#182e49", "#506681", "#d6e0ec"
+        accent = "#1967b6"
+        root.configure(bg="#eff4f9")
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
+            tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
+        bold = ("Microsoft YaHei UI", 10, "bold")
+        style = ttk.Style(root)
+        style.theme_use("clam")
+        style.configure(".", background="#eff4f9", foreground=ink, font="TkDefaultFont",
+                        bordercolor=line, lightcolor=line, darkcolor=line, focuscolor=accent)
+        style.configure("TButton", width=-4, padding=(px(9), px(4 if compact else 7)),
+                        background="white", lightcolor="white", darkcolor="white")
+        style.configure("Primary.TButton", font=bold, foreground="white", background=accent,
+                        bordercolor=accent, lightcolor=accent, darkcolor=accent, focuscolor="white")
+        style.configure("Danger.TButton", foreground="#b42339")
+        for name, hover, down in (("TButton", "#e1edfc", "#cbdef6"),
+                                  ("Primary.TButton", "#224d85", "#15365d")):
+            colors = [("disabled", "#e6ecf3"), ("pressed", down), ("active", hover)]
+            style.map(name, background=colors, lightcolor=colors, darkcolor=colors,
+                      foreground=[("disabled", "#8393a8")])
+        for name in ("TEntry", "TCombobox", "TSpinbox"):
+            style.configure(name, padding=px(4 if compact else 6), fieldbackground="white")
+            style.map(name, bordercolor=[("focus", accent)], fieldbackground=[
+                ("disabled", "#e6ecf3"), ("readonly", "white")])
+        style.configure("TLabelframe", padding=px(5 if compact else 10))
+        style.configure("TLabelframe.Label", font=bold)
+        style.configure("Section.TLabel", font=bold, padding=(0, px(3)))
+        style.configure("Hint.TLabel", foreground=muted)
+        style.configure("Treeview", rowheight=px(30 if compact else 37), background="white",
+                        fieldbackground="white", font=("Microsoft YaHei UI", 10 if compact else 11))
+        style.configure("Treeview.Heading", background="#dfe9f5", font=bold, relief="flat",
+                        padding=(px(3), px(4 if compact else 8)))
+        style.map("Treeview", background=[("selected", "#cce3ff")],
+                  foreground=[("selected", "#103e75")])
+        style.configure("Horizontal.TProgressbar", troughcolor="#dce6f2", background=accent,
+                        lightcolor=accent, darkcolor=accent, thickness=px(9))
+        style.configure("Sash", sashthickness=px(8), gripcount=0)
+        style.configure("TScrollbar", background="#c7d5e5", troughcolor="#edf2f8",
+                        arrowsize=px(13), arrowcolor=muted)
+        root.option_add("*Text.background", "#ffffff")
+        root.option_add("*Text.foreground", ink)
+        root.option_add("*Text.borderWidth", 0)
+        root.option_add("*Text.padX", px(10))
+        root.option_add("*Text.padY", px(7))
+
+        header = tk.Frame(root, bg="#142b49", padx=self.gap, pady=px(6 if compact else 13))
+        header.pack(fill="x")
+        tk.Label(header, text="DIR", fg="white", bg=accent, font=("Segoe UI", 11, "bold"),
+                 padx=px(8), pady=px(3)).pack(side="left")
+        tk.Label(header, text="目录迁移", bg="#142b49", fg="white",
+                 font=("Microsoft YaHei UI", 15, "bold")).pack(side="left", padx=px(10))
+        tk.Label(header, text="迁移前请先检查源目录和目标位置", bg="#142b49", fg="#c1d6ef",
+                 font="TkDefaultFont").pack(side="right")
 
     # -- 辅助
     def log(self, msg):
@@ -1155,8 +1237,11 @@ class App(object):
         tk = self.tk
         w = tk.Toplevel(self.root)
         w.title("操作说明")
-        w.geometry("760x560")
-        t = tk.Text(w, wrap="word")
+        w.geometry(f"{min(self.px(920), self.root.winfo_width())}x{min(self.px(720), self.root.winfo_height())}")
+        t = tk.Text(w, wrap="word", spacing3=self.px(4))
+        scroll = self.ttk.Scrollbar(w, command=t.yview)
+        scroll.pack(side="right", fill="y")
+        t.configure(yscrollcommand=scroll.set)
         t.insert("1.0", HELP_TEXT)
         t.configure(state="disabled")
         t.pack(fill="both", expand=True, padx=8, pady=8)

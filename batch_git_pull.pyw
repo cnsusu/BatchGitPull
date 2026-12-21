@@ -2019,8 +2019,8 @@ DEFAULT_CONFIG = {
     "ff_only": True,
     "jobs": DEFAULT_JOBS,
     "check_minutes": DEFAULT_CHECK_MINUTES,
-    "width": 1180,
-    "height": 720,
+    "width": 1460,
+    "height": 900,
 }
 
 
@@ -2136,9 +2136,6 @@ class App:
         self.root.title(APP_NAME)
         self.cfg = load_config()
         self.scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
-        self.root.geometry(f"{self.px(self.cfg['width'])}x{self.px(self.cfg['height'])}")
-        self.root.minsize(self.px(760), self.px(480))
-
         self.events = queue.Queue()
         self.rows = {}           # iid -> dict
         self.root_dir = None
@@ -2192,24 +2189,78 @@ class App:
 
     # ---- 界面构建 ----
     def _setup_style(self):
+        # 保持单文件可移植，主题只使用 Tk 内置资源。
+        root = self.root
+        px = self.px
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        limit_w, limit_h = sw - px(32), sh - px(100)
+        root.minsize(min(px(1020), limit_w), min(px(620), limit_h))
+        width = min(px(self.cfg['width']), limit_w)
+        height = min(px(self.cfg['height']), limit_h)
+        root.geometry(f"{width}x{height}+{(sw-width)//2}+{max(0, (sh-height-px(50))//2)}")
+        compact = limit_h < px(760)
+        self.gap = px(10 if compact else 16)
+        ink, muted, line = "#182e49", "#506681", "#d6e0ec"
+        accent = "#2463cc"
+        root.configure(bg="#eff4f9")
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
-            try:
-                tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=9)
-            except Exception:
-                pass
-        style = ttk.Style(self.root)
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
-        lh = tkfont.nametofont("TkDefaultFont").metrics("linespace")
-        style.configure("Treeview", rowheight=int(lh * 1.6))
+            tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
+        bold = ("Microsoft YaHei UI", 10, "bold")
+        style = ttk.Style(root)
+        style.theme_use("clam")
+        style.configure(".", background="#eff4f9", foreground=ink, font="TkDefaultFont",
+                        bordercolor=line, lightcolor=line, darkcolor=line, focuscolor=accent)
+        style.configure("TButton", width=-4, padding=(px(9), px(4 if compact else 7)),
+                        background="white", lightcolor="white", darkcolor="white")
+        style.configure("Primary.TButton", font=bold, foreground="white", background=accent,
+                        bordercolor=accent, lightcolor=accent, darkcolor=accent, focuscolor="white")
+        style.configure("Danger.TButton", foreground="#b42339")
+        for name, hover, down in (("TButton", "#e1edfc", "#cbdef6"),
+                                  ("Primary.TButton", "#224d85", "#15365d")):
+            colors = [("disabled", "#e6ecf3"), ("pressed", down), ("active", hover)]
+            style.map(name, background=colors, lightcolor=colors, darkcolor=colors,
+                      foreground=[("disabled", "#8393a8")])
+        for name in ("TEntry", "TCombobox", "TSpinbox"):
+            style.configure(name, padding=px(4 if compact else 6), fieldbackground="white")
+            style.map(name, bordercolor=[("focus", accent)], fieldbackground=[
+                ("disabled", "#e6ecf3"), ("readonly", "white")])
+        style.configure("TLabelframe", padding=px(5 if compact else 10))
+        style.configure("TLabelframe.Label", font=bold)
+        style.configure("Section.TLabel", font=bold, padding=(0, px(3)))
+        style.configure("Hint.TLabel", foreground=muted)
+        style.configure("Treeview", rowheight=px(30 if compact else 37), background="white",
+                        fieldbackground="white", font=("Microsoft YaHei UI", 10 if compact else 11))
+        style.configure("Treeview.Heading", background="#dfe9f5", font=bold, relief="flat",
+                        padding=(px(3), px(4 if compact else 8)))
+        style.map("Treeview", background=[("selected", "#cce3ff")],
+                  foreground=[("selected", "#103e75")])
+        style.configure("Horizontal.TProgressbar", troughcolor="#dce6f2", background=accent,
+                        lightcolor=accent, darkcolor=accent, thickness=px(9))
+        style.configure("Sash", sashthickness=px(8), gripcount=0)
+        style.configure("TScrollbar", background="#c7d5e5", troughcolor="#edf2f8",
+                        arrowsize=px(13), arrowcolor=muted)
+        root.option_add("*Text.background", "#ffffff")
+        root.option_add("*Text.foreground", ink)
+        root.option_add("*Text.borderWidth", 0)
+        root.option_add("*Text.padX", px(10))
+        root.option_add("*Text.padY", px(7))
+
+        header = tk.Frame(root, bg="#142b49", padx=self.gap, pady=px(6 if compact else 13))
+        header.pack(fill="x")
+        tk.Label(header, text="Git", fg="white", bg=accent, font=("Segoe UI", 11, "bold"),
+                 padx=px(8), pady=px(3)).pack(side="left")
+        tk.Label(header, text="批量仓库管理", bg="#142b49", fg="white",
+                 font=("Microsoft YaHei UI", 15, "bold")).pack(side="left", padx=px(10))
+        tk.Label(header, text="勾选仓库进行拉取    /    双击项目打开目录", bg="#142b49", fg="#c1d6ef",
+                 font="TkDefaultFont").pack(side="right")
 
     def _build(self):
         root = self.root
-        pad = self.px(6)
+        pad = self.gap
 
         top = ttk.Frame(root, padding=(pad, pad, pad, 2))
         top.pack(fill="x")
-        ttk.Label(top, text="目录:").pack(side="left")
+        ttk.Label(top, text="工作目录", style="Section.TLabel").pack(side="left")
         self.dir_var = tk.StringVar()
         self.dir_box = ttk.Entry(top, textvariable=self.dir_var)
         self.dir_box.pack(side="left", fill="x", expand=True, padx=4)
@@ -2218,20 +2269,22 @@ class App:
         self.btn_rescan.pack(side="left", padx=2)
         self.btn_check = ttk.Button(top, text="检查状态", command=lambda: self.start_check(True))
         self.btn_check.pack(side="left", padx=2)
+        options = ttk.Frame(root, padding=(pad, 6, pad, 0))
+        options.pack(fill="x")
         self.interval_labels = {m: (f"{m} 分钟" if m else "关闭") for m in CHECK_INTERVALS}
         self.interval_var = tk.StringVar(value=self.interval_labels[self.cfg["check_minutes"]])
-        self.interval_box = ttk.Combobox(top, textvariable=self.interval_var, width=7,
+        self.interval_box = ttk.Combobox(options, textvariable=self.interval_var, width=7,
                                          state="readonly", values=list(self.interval_labels.values()))
         self.interval_box.bind("<<ComboboxSelected>>", self._on_interval)
         self.interval_box.pack(side="right")
-        ttk.Label(top, text="自动检查:").pack(side="right", padx=(12, 2))
+        ttk.Label(options, text="自动检查:").pack(side="right", padx=(12, 2))
         self.jobs_var = tk.StringVar(value=str(self.cfg["jobs"]))
-        self.jobs_box = ttk.Combobox(top, textvariable=self.jobs_var, width=3, state="readonly",
+        self.jobs_box = ttk.Combobox(options, textvariable=self.jobs_var, width=3, state="readonly",
                                      values=[str(i) for i in range(1, MAX_JOBS + 1)])
         self.jobs_box.pack(side="right")
-        ttk.Label(top, text="并发:").pack(side="right", padx=(12, 2))
+        ttk.Label(options, text="并发:").pack(side="right", padx=(12, 2))
         self.ff_var = tk.BooleanVar(value=self.cfg["ff_only"])
-        self.ff_check = ttk.Checkbutton(top, text="仅快进（--ff-only）", variable=self.ff_var)
+        self.ff_check = ttk.Checkbutton(options, text="仅快进（--ff-only）", variable=self.ff_var)
         self.ff_check.pack(side="right", padx=(12, 0))
 
         # 底部（先 pack，保证缩小窗口时仍可见）
@@ -2243,7 +2296,7 @@ class App:
         ttk.Label(sb, textvariable=self.status_var, anchor="w").pack(side="left", fill="x", expand=True)
         act = ttk.Frame(root, padding=(pad, 4, pad, 2))
         act.pack(side="bottom", fill="x")
-        self.btn_start = ttk.Button(act, text="开始拉取", command=self.start_pull)
+        self.btn_start = ttk.Button(act, text="开始拉取", style="Primary.TButton", command=self.start_pull)
         self.btn_start.pack(side="left")
         self.btn_stop = ttk.Button(act, text="停止", command=self.stop)
         self.btn_stop.pack(side="left", padx=4)
@@ -2261,19 +2314,19 @@ class App:
 
         # 左：目录列表
         left = ttk.Frame(main)
-        ttk.Label(left, text="目录列表").pack(anchor="w", pady=(0, 2))
+        ttk.Label(left, text="目录列表", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
         lb = ttk.Frame(left)
         lb.pack(side="bottom", fill="x", pady=(4, 0))
         self.btn_browse = ttk.Button(lb, text="添加目录…", command=self.browse)
         self.btn_server = ttk.Button(lb, text="服务器…", command=self.connect_server)
-        self.btn_del_dir = ttk.Button(lb, text="移除", command=self.remove_dir)
+        self.btn_del_dir = ttk.Button(lb, text="移除", style="Danger.TButton", command=self.remove_dir)
         for i, b in enumerate((self.btn_browse, self.btn_server, self.btn_del_dir)):
             b.grid(row=0, column=i, sticky="we", padx=(0 if i == 0 else 2, 0))
             lb.columnconfigure(i, weight=1, uniform="dirbtn")
         lf = ttk.Frame(left)
         lf.pack(fill="both", expand=True)
         self.dir_tree = ttk.Treeview(lf, columns=("where",), show="tree", selectmode="browse")
-        self.dir_tree.column("#0", width=self.px(140), stretch=True)
+        self.dir_tree.column("#0", width=self.px(170), stretch=True)
         self.dir_tree.column("where", width=self.px(110), stretch=False, anchor="w")
         self.dir_tree.tag_configure("remote", foreground="#0969da")
         dvsb = ttk.Scrollbar(lf, orient="vertical", command=self.dir_tree.yview)
@@ -2287,8 +2340,7 @@ class App:
         # 右：当前目录下的项目
         right = ttk.Frame(main)
         main.add(right, weight=1)
-        bar = ttk.Frame(right, padding=(pad, 0, 0, 4))
-        bar.pack(fill="x")
+        bar = options
         self.sel_buttons = []
         for text, cmd in (("全选", self.check_all), ("全不选", self.check_none),
                           ("反选", self.check_invert), ("选中失败项", self.check_failed),
@@ -2296,32 +2348,34 @@ class App:
             b = ttk.Button(bar, text=text, command=cmd)
             b.pack(side="left", padx=(0, 4))
             self.sel_buttons.append(b)
-        self.btn_clone = ttk.Button(bar, text="克隆项目…", command=self.clone_project)
+        self.btn_clone = ttk.Button(top, text="克隆项目…", command=self.clone_project)
         self.btn_clone.pack(side="right")
-        self.btn_pull_sel = ttk.Button(bar, text="更新选中项目", command=self.pull_selected)
+        self.btn_pull_sel = ttk.Button(top, text="更新选中项目", command=self.pull_selected)
         self.btn_pull_sel.pack(side="right", padx=4)
 
         paned = ttk.PanedWindow(right, orient="vertical")
-        paned.pack(fill="both", expand=True, padx=(pad, 0))
+        paned.pack(fill="both", expand=True)
 
         tf = ttk.Frame(paned)
         cols = ("check", "name", "branch", "sync", "action", "status", "message", "time")
-        self.tree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="extended")
+        self.tree = ttk.Treeview(tf, columns=cols, height=6, show="headings", selectmode="extended")
         heads = {"check": "☑", "name": "项目", "branch": "分支", "sync": "本地/远端",
                  "action": "提交推送", "status": "执行状态", "message": "说明", "time": "耗时"}
-        widths = {"check": 36, "name": 160, "branch": 90, "sync": 210, "action": 100,
-                  "status": 70, "message": 260, "time": 56}
+        widths = {"check": 36, "name": 160, "branch": 90, "sync": 210, "action": 118,
+                  "status": 88, "message": 260, "time": 56}
         left = ("name", "branch", "sync", "message")
         for c in cols:
             self.tree.heading(c, text=heads[c], anchor="w" if c in left else "center")
             self.tree.column(c, width=self.px(widths[c]),
-                             stretch=(c == "message"),
+                             minwidth=self.px(110 if c == "message" else 24), stretch=(c == "message"),
                              anchor="w" if c in left else "center")
         self.tree.heading("check", command=self.toggle_all_heading)
         vsb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vsb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
+        xs = ttk.Scrollbar(tf, orient="horizontal", command=self.tree.xview)
+        xs.pack(side="bottom", fill="x")
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=xs.set)
         vsb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
         self.tree.tag_configure("ok", foreground="#1a7f37")
         self.tree.tag_configure("bad", foreground="#cf222e")
         self.tree.tag_configure("run", foreground="#0969da")
@@ -2337,7 +2391,8 @@ class App:
         paned.add(tf, weight=3)
 
         df = ttk.Frame(paned)
-        self.detail = tk.Text(df, height=8, wrap="none", font=("Consolas", 10), undo=False)
+        ttk.Label(df, text="执行详情", style="Section.TLabel").pack(anchor="w")
+        self.detail = tk.Text(df, height=6, wrap="none", spacing3=self.px(3), font=("Consolas", 11), undo=False)
         dsb = ttk.Scrollbar(df, orient="vertical", command=self.detail.yview)
         hsb = ttk.Scrollbar(df, orient="horizontal", command=self.detail.xview)
         self.detail.configure(yscrollcommand=dsb.set, xscrollcommand=hsb.set)
@@ -3598,8 +3653,8 @@ class CommitDialog:
         top = self.top = tk.Toplevel(app.root)
         top.title(f"{ACT_COMMIT_PUSH} - {repo.name}")
         top.transient(app.root)
-        top.geometry(f"{px(760)}x{px(540)}")
-        top.minsize(px(520), px(380))
+        top.geometry(f"{min(px(960), app.root.winfo_width())}x{min(px(700), app.root.winfo_height())}")
+        top.minsize(px(740), px(420))
         frm = ttk.Frame(top, padding=px(8))
         frm.pack(fill="both", expand=True)
 
@@ -3619,13 +3674,13 @@ class CommitDialog:
         bottom = ttk.Frame(frm)
         bottom.pack(side="bottom", fill="x", pady=(8, 0))
         self.note_var = tk.StringVar()
-        ttk.Label(bottom, textvariable=self.note_var, foreground="#cf222e").pack(side="left")
+        ttk.Label(bottom, textvariable=self.note_var, foreground="#cf222e").pack(anchor="w")
         ttk.Button(bottom, text="取消", command=self.cancel).pack(side="right")
-        ttk.Button(bottom, text=ACT_COMMIT_PUSH, command=self.ok).pack(side="right", padx=6)
+        ttk.Button(bottom, text=ACT_COMMIT_PUSH, style="Primary.TButton", command=self.ok).pack(side="right", padx=6)
 
         hdr = ttk.Frame(frm)
         hdr.pack(fill="x", pady=(8, 2))
-        ttk.Label(hdr, text="要提交的文件（未跟踪的新文件默认不勾选；已暂存的文件一定会提交）：").pack(side="left")
+        ttk.Label(hdr, text="提交文件（新文件默认不勾选，已暂存文件一定会提交）").pack(side="left")
         ttk.Button(hdr, text="全不选", command=lambda: self._set_all(False)).pack(side="right")
         ttk.Button(hdr, text="全选", command=lambda: self._set_all(True)).pack(side="right", padx=4)
 
@@ -3639,8 +3694,8 @@ class CommitDialog:
             self.tree.column(c, width=px(w), anchor=anchor, stretch=(c == "path"))
         vsb = ttk.Scrollbar(lf, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
         self.tree.tag_configure("muted", foreground="#808080")
         self.tree.tag_configure("bad", foreground="#cf222e")
 
@@ -4416,6 +4471,9 @@ def run_selftest():
             rtmp = os.path.join(tmp, "rtmp")
             os.makedirs(rtmp)
             senv = dict(os.environ, TMPDIR=rtmp.replace("\\", "/"))
+            if os.name == "nt":
+                # 直接启动 Git for Windows 的 sh 时不会加载登录环境。
+                senv["PATH"] = os.path.dirname(sh_exe) + os.pathsep + senv.get("PATH", "")
             be = ShellBackend([sh_exe], "selftest@local", 4, env=senv)
             try:
                 rc, o, e, to = be.sh("printf abc; printf err >&2", 30)
@@ -4516,7 +4574,13 @@ def run_selftest():
                                         merge=False, jobs=2, status=False)
                 check("远程 CLI 拉取 -> 退出码 0", _cli_main(ns, be, "ssh://selftest") == 0)
 
-                check("远程扫描: 返回 pwd 根目录", res.root and os.path.samefile(res.root, rwork), res.root)
+                # 模拟服务器的 pwd 是 MSYS 路径，仅在本地断言时转换。
+                local_root = res.root
+                if os.name == "nt" and local_root:
+                    local_root = subprocess.check_output(
+                        [sh_exe, "-c", 'cygpath -w "$1"', "sh", local_root],
+                        env=senv, timeout=10, encoding="utf-8").strip()
+                check("远程扫描: 返回 pwd 根目录", local_root and os.path.samefile(local_root, rwork), res.root)
                 r = clone_repo(be, res.root, b_up.replace("\\", "/"), "", "r_cloned")
                 check("远程: 克隆", r.status == ST_CLONED and
                       read_branch(os.path.join(rwork, "r_cloned")) == "main", f"{r.status} {r.message}")
