@@ -1631,9 +1631,6 @@ def run_gui(initial_dir=None):
             root.geometry(f"{width}x{height}+{(sw-width)//2}+{max(0, (sh-height-px(50))//2)}")
             compact = limit_h < px(760)
             self.gap = px(10 if compact else 16)
-            ink, muted, line = "#182e49", "#506681", "#d6e0ec"
-            accent = "#315ac8"
-            root.configure(bg="#eff4f9")
             for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
                 tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
             tkfont.nametofont("TkFixedFont").configure(family="Consolas", size=10)
@@ -1643,51 +1640,31 @@ def run_gui(initial_dir=None):
             bold = ("Microsoft YaHei UI", 10, "bold")
             style = ttk.Style(root)
             style.theme_use("clam")
-            style.configure(".", background="#eff4f9", foreground=ink, font="TkDefaultFont",
-                            bordercolor=line, lightcolor=line, darkcolor=line, focuscolor=accent)
-            style.configure("TButton", width=-4, padding=(px(10), pad_v),
-                            background="white", lightcolor="white", darkcolor="white")
-            style.configure("Primary.TButton", font=bold, foreground="white", background=accent,
-                            bordercolor=accent, lightcolor=accent, darkcolor=accent, focuscolor="white")
-            style.configure("Danger.TButton", foreground="#b42339")
-            for name, hover, down in (("TButton", "#e1edfc", "#cbdef6"),
-                                      ("Primary.TButton", "#224d85", "#15365d")):
-                colors = [("disabled", "#e6ecf3"), ("pressed", down), ("active", hover)]
-                style.map(name, background=colors, lightcolor=colors, darkcolor=colors,
-                          foreground=[("disabled", "#8393a8")])
+            bg = style.lookup(".", "background")
+            root.configure(bg=bg)
+            root.option_add("*Toplevel.background", bg)
+            style.configure(".", font="TkDefaultFont")
+            style.configure("TButton", width=-4, padding=(px(10), pad_v))
+            style.configure("Primary.TButton", font=bold)
             for name in ("TEntry", "TCombobox", "TSpinbox"):
-                style.configure(name, padding=(px(6), pad_v + 1), fieldbackground="white")
-                style.map(name, bordercolor=[("focus", accent)], fieldbackground=[
-                    ("disabled", "#e6ecf3"), ("readonly", "white")])
+                style.configure(name, padding=(px(6), pad_v + 1))
             style.configure("TLabelframe", padding=px(5 if compact else 10))
             style.configure("TLabelframe.Label", font=bold)
             style.configure("Section.TLabel", font=bold, padding=(0, px(3)))
-            style.configure("Hint.TLabel", foreground=muted)
             for name in ("TCheckbutton", "TRadiobutton"):
-                style.configure(name, indicatorsize=px(15), indicatormargin=(0, 0, px(6), 0),
-                                indicatorbackground="white")
-                style.map(name, indicatorbackground=[("disabled", "#e6ecf3"), ("selected", accent)],
-                          indicatorforeground=[("selected", "white")])
-            style.configure("Treeview", rowheight=row_h, background="white",
-                            fieldbackground="white", font="TkDefaultFont")
-            style.configure("Treeview.Heading", background="#dfe9f5", font=bold, relief="flat",
+                style.configure(name, indicatorsize=px(15), indicatormargin=(0, 0, px(6), 0))
+            style.configure("Treeview", rowheight=row_h, font="TkDefaultFont")
+            style.configure("Treeview.Heading", font=bold,
                             padding=(px(6), pad_v + px(1)))
-            style.map("Treeview", background=[("selected", "#cce3ff")],
-                      foreground=[("selected", "#103e75")])
             style.configure("Sash", sashthickness=px(8), gripcount=0)
-            style.configure("TScrollbar", background="#c7d5e5", troughcolor="#edf2f8",
-                            arrowsize=px(13), arrowcolor=muted)
-            root.option_add("*Text.background", "#ffffff")
-            root.option_add("*Text.foreground", ink)
+            style.configure("TScrollbar", arrowsize=px(13))
             root.option_add("*Text.borderWidth", 0)
             root.option_add("*Text.padX", px(10))
             root.option_add("*Text.padY", px(7))
 
             style.configure("Prod.TLabel", foreground="#ba1933", font=bold)
             style.configure("TNotebook.Tab", font=bold, padding=(px(16), px(6)))
-            style.map("TNotebook.Tab", background=[("selected", accent)],
-                      padding=[("selected", (px(16), px(6)))], expand=[("selected", (0, 0, 0, 0))],
-                      foreground=[("selected", "white")])
+            style.map("TNotebook.Tab", padding=[("selected", (px(16), px(6)))], expand=[("selected", (0, 0, 0, 0))])
 
         # ---------------------------------------------------- 线程/队列
         def post(self, fn, *args):
