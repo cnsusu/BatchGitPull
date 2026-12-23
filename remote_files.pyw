@@ -1363,6 +1363,138 @@ class FileDrop:
         return out
 
 
+class DropTarget:
+    """识别鼠标下的资源管理器文件夹或桌面，用于拖出下载（仅 Windows）。
+
+    不用 OLE 拖放：DoDragDrop 的消息循环会在 Tk 回调内重入 Tk，可能崩溃。
+    改为松手时查出目标文件夹，再走普通下载任务。
+    """
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes as w
+        self.ct, self.w = ctypes, w
+        u32 = self.u32 = ctypes.WinDLL("user32")
+        u32.GetCursorPos.argtypes = [ctypes.POINTER(w.POINT)]
+        u32.WindowFromPoint.argtypes, u32.WindowFromPoint.restype = [w.POINT], w.HWND
+        u32.GetAncestor.argtypes, u32.GetAncestor.restype = [w.HWND, w.UINT], w.HWND
+        u32.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+
+    def under_cursor(self):
+        """鼠标在文件夹内容区或桌面上时，返回由内到外的 [(窗口句柄, 类名)]，否则返回 None。"""
+        pt = self.w.POINT()
+        if not self.u32.GetCursorPos(self.ct.byref(pt)):
+            return None
+        chain, h = [], self.u32.WindowFromPoint(pt)
+        while h and len(chain) < 32:
+            buf = self.ct.create_unicode_buffer(256)
+            self.u32.GetClassNameW(h, buf, 256)
+            chain.append((h, buf.value))
+            h = self.u32.GetAncestor(h, 1)     # GA_PARENT；顶层窗口的上级是桌面窗口 #32769
+        names = {c for _h, c in chain}
+        if "SHELLDLL_DefView" in names and names & {"CabinetWClass", "ExploreWClass", "Progman", "WorkerW"}:
+            return chain
+        return None
+
+    def folder(self, chain):
+        """under_cursor() 的结果 -> 本地文件夹路径。会跨进程调用，须在后台线程执行。"""
+        if {c for _h, c in chain} & {"Progman", "WorkerW"}:
+            d = self.desktop()
+        else:
+            d = self.explorer_folder({h for h, _c in chain})
+        if not d or not os.path.isdir(d):
+            raise RfError("该位置不是可保存文件的文件夹")
+        return d
+
+    def desktop(self):
+        buf = self.ct.create_unicode_buffer(1024)
+        f = self.ct.WinDLL("shell32").SHGetFolderPathW
+        f.argtypes = [self.w.HWND, self.ct.c_int, self.w.HANDLE, self.w.DWORD, self.w.LPWSTR]
+        return buf.value if f(None, 0x10, None, 0, buf) == 0 else ""      # CSIDL_DESKTOPDIRECTORY
+
+    def explorer_folder(self, hwnds):
+        """在已打开的资源管理器窗口（Win11 为标签页）中找到句柄属于 hwnds 的那个，返回其路径。"""
+        ct, w = self.ct, self.w
+        ptr, ref = ct.c_void_p, ct.byref
+
+        class Pair(ct.Structure):
+            _fields_ = [("a", ptr), ("b", ptr)]
+
+        class Value(ct.Union):
+            _fields_ = [("n", ct.c_longlong), ("pair", Pair)]
+
+        class Variant(ct.Structure):
+            _fields_ = [("vt", ct.c_ushort), ("reserved", ct.c_ushort * 3), ("v", Value)]
+
+        def guid(text):
+            return (ct.c_byte * 16).from_buffer_copy(uuid.UUID(text).bytes_le)
+
+        def call(obj, index, *args, types=()):
+            """按虚表序号调用 COM 方法，失败抛 OSError。"""
+            return ct.WINFUNCTYPE(ct.HRESULT, *types)(index, "com")(obj, *args)
+
+        held = []
+
+        def get(obj, index, *args, types=()):
+            """调用最后一个参数为输出接口指针的方法；接口在结束时统一释放。"""
+            out = ptr()
+            call(obj, index, *args, ref(out), types=(*types, ptr))
+            if out:
+                held.append(out)
+            return out
+
+        ole, sh32 = ct.OleDLL("ole32"), ct.WinDLL("shell32")
+        ole.CoInitializeEx.argtypes = [ptr, w.DWORD]
+        ole.CoCreateInstance.argtypes = [ptr, ptr, w.DWORD, ptr, ptr]
+        ole.CoTaskMemFree.argtypes, ole.CoTaskMemFree.restype = [ptr], None
+        ole.CoUninitialize.restype = None
+        sh32.SHGetPathFromIDListEx.argtypes = [ptr, w.LPWSTR, w.DWORD, ct.c_int]
+        i_shell_browser = guid("000214E2-0000-0000-C000-000000000046")
+
+        def browser_of(item):
+            provider = get(item, 0, guid("6D5140C1-7436-11CE-8034-00AA006009FA"), types=(ptr,))   # IServiceProvider
+            return get(provider, 3, i_shell_browser, i_shell_browser, types=(ptr, ptr))           # QueryService
+
+        def path_of(browser):
+            view = get(browser, 15)                                                        # QueryActiveShellView
+            fv = get(view, 0, guid("CDE725B0-CCC9-4519-917E-325D72FAB4CE"), types=(ptr,))         # IFolderView
+            pf = get(fv, 5, guid("1AC3D9F0-175C-11D1-95BE-00609797EA4F"), types=(ptr,))   # GetFolder(IPersistFolder2)
+            pidl = ptr()
+            call(pf, 5, ref(pidl), types=(ptr,))                                           # GetCurFolder
+            try:
+                buf = ct.create_unicode_buffer(32768)
+                return buf.value if sh32.SHGetPathFromIDListEx(pidl, buf, len(buf), 0) else ""
+            finally:
+                ole.CoTaskMemFree(pidl)
+
+        ole.CoInitializeEx(None, 2)            # 单线程套间
+        try:
+            wins = ptr()
+            ole.CoCreateInstance(guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39"), None, 23,          # ShellWindows
+                                 guid("85CB6900-4D95-11CF-960C-0080C7F4EE85"), ref(wins))
+            held.append(wins)
+            n = ct.c_long()
+            call(wins, 7, ref(n), types=(ptr,))                                            # get_Count
+            for i in range(n.value):
+                index = Variant(vt=3)                                                      # VT_I4
+                index.v.n = i
+                try:
+                    item = get(wins, 8, index, types=(Variant,))                           # Item
+                    if not item:
+                        continue
+                    browser, h = browser_of(item), w.HWND()
+                    call(browser, 3, ref(h), types=(ptr,))                                 # GetWindow
+                except OSError:                # 正在关闭的窗口等，不影响查找其他窗口
+                    continue
+                if h.value in hwnds:
+                    return path_of(browser)
+            return ""
+        finally:
+            for o in reversed(held):
+                ct.WINFUNCTYPE(ct.c_ulong)(2, "Release")(o)
+            ole.CoUninitialize()
+
+
 def file_type(e):
     if e.attrs.is_link:
         return "链接（目录）" if e.opens_as_dir else ("链接" if e.target else "失效链接")
@@ -1531,6 +1663,8 @@ class App:
         self.list.tag_configure("cut", foreground="#888")
         self.list.tag_configure("bad", foreground="#cf222e")
         for seq, fn in (("<Double-1>", self._on_double), ("<Button-3>", self._on_menu),
+                        ("<ButtonPress-1>", self._drag_press), ("<B1-Motion>", self._drag_move),
+                        ("<ButtonRelease-1>", self._drag_release), ("<Escape>", lambda _e: self._drag_end()),
                         ("<<TreeviewSelect>>", lambda _e: self._update_controls()),
                         ("<Return>", lambda _e: self.open_sel()), ("<BackSpace>", lambda _e: self.go_up()),
                         ("<Delete>", lambda _e: self.delete_sel()), ("<F2>", lambda _e: self.rename_sel()),
@@ -1538,8 +1672,12 @@ class App:
                         ("<Control-v>", lambda _e: self.paste_here()), ("<Control-a>", self._select_all)):
             self.list.bind(seq, fn)
         main.add(rf, weight=1)
-        self.drop = None
+        self.drop = self.target = self.drag = None
         if os.name == "nt":
+            try:
+                self.target = DropTarget()
+            except (OSError, AttributeError) as e:
+                self.events.put((lambda x: self.status(f"拖拽下载不可用：{x}"), e))
             try:
                 self.drop = FileDrop(self.list, lambda paths: self.events.put((self._on_drop, paths)))
             except (OSError, AttributeError) as e:
@@ -2146,20 +2284,70 @@ class App:
     def _download(self, sel):
         if not sel:
             return
+        what = self._download_items(sel)
         d = filedialog.askdirectory(parent=self.root, initialdir=self.cfg["local_dir"] or None, mustexist=True)
-        if not d:
-            return
-        d = os.path.normpath(d)
-        self._remember_local(d)
-        items = [(rjoin(self.path, e.name), e.opens_as_dir, (e.target or e.attrs).size) for e in sel]
+        if d:
+            d = os.path.normpath(d)
+            self._remember_local(d)
+            self._download_to(d, *what)
+
+    def _download_items(self, sel):
         used = set()
-        names = [local_name(e.name, used) for e in sel]
+        return (self.server(), [(rjoin(self.path, e.name), e.opens_as_dir, (e.target or e.attrs).size) for e in sel],
+                [local_name(e.name, used) for e in sel])
+
+    def _download_to(self, d, srv, items, names):
         over = self._ask_overwrite([n for n in names if os.path.lexists(os.path.join(d, n))])
         if over is None:
             return
-        srv = self.server()
         self._add_task(f"下载 {self._title([p for p, _d, _s in items])}", (),
-                       lambda job: download(srv, items, d, job, over))
+                       lambda job: download(srv, items, d, job, over), f"{srv.host.alias} → {d}")
+
+    # ---- 拖出下载 ----
+    def _drag_press(self, e):
+        self.drag = None
+        iid = self.list.identify_row(e.y)
+        if self.target is None or not iid or self.list.identify_region(e.x, e.y) not in ("tree", "cell"):
+            return None
+        # 按在已选中的项上时先保留多选，松手仍未拖动才改为只选这一项
+        keep = not e.state & 0x5 and iid in self.list.selection()      # 0x5：Shift、Ctrl
+        self.drag = {"iid": iid, "x": e.x, "y": e.y, "keep": keep, "what": None}
+        if not keep:
+            return None
+        self.list.focus_set()
+        self.list.focus(iid)
+        return "break"
+
+    def _drag_move(self, e):
+        g = self.drag
+        if not g:
+            return
+        if g["what"] is None:
+            if max(abs(e.x - g["x"]), abs(e.y - g["y"])) < self.px(6):
+                return
+            if g["iid"] not in self.list.selection():
+                self.drag = None
+                return
+            g["what"] = self._download_items(self.selection())
+        self.list.configure(cursor="plus" if self.target.under_cursor() else "no" if os.name == "nt" else "circle")
+
+    def _drag_end(self):
+        g, self.drag = self.drag, None
+        self.list.configure(cursor="")
+        return g
+
+    def _drag_release(self, _e):
+        g = self._drag_end()
+        if not g:
+            return
+        if g["what"] is None:
+            if g["keep"] and self.list.exists(g["iid"]):
+                self.list.selection_set(g["iid"])
+            return
+        chain = self.target.under_cursor()
+        if chain:
+            self.bg(lambda: self.target.folder(chain), lambda d: self._download_to(d, *g["what"]),
+                    lambda x: self.error("下载", x))
 
     def delete_sel(self):
         sel = self.selection()
@@ -2535,6 +2723,10 @@ def selftest():
             check("接收资源管理器拖放", _selftest_drop(want) == want)
         else:
             print("SKIP 拖放（仅 Windows）")
+        if os.name == "nt":
+            t = DropTarget()
+            check("识别桌面文件夹", os.path.isdir(t.desktop()))
+            check("枚举资源管理器窗口", t.explorer_folder(set()) == "")
 
         # 5. 完整文件操作
         exe = find_sftp_server()
