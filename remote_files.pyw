@@ -1153,6 +1153,66 @@ def auto_scroll(sb, widget, **pack_opts):
     return set_
 
 
+WM_NCDESTROY, WM_DROPFILES = 0x0082, 0x0233
+
+
+class FileDrop:
+    """让一个 Tk 控件接收从 Windows 资源管理器拖入的文件（仅 Windows）。
+
+    子类化控件的窗口过程来接收 WM_DROPFILES。窗口过程在 Tk 派发消息时被调用，
+    其中不能调用任何 Tk 接口，否则可能崩溃：on_drop 只应把路径放进队列。
+    """
+
+    def __init__(self, widget, on_drop):
+        import ctypes
+        from ctypes import wintypes as w
+        self.on_drop = on_drop
+        self.hwnd = widget.winfo_id()
+        u32, sh32 = ctypes.WinDLL("user32", use_last_error=True), ctypes.WinDLL("shell32")
+        self.ct, self.sh32 = ctypes, sh32
+        lresult = ctypes.c_ssize_t
+        proc_t = ctypes.WINFUNCTYPE(lresult, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+        # 32 位 Python 的 user32 没有 *Ptr 版本
+        set_long = getattr(u32, "SetWindowLongPtrW", None) or u32.SetWindowLongW
+        set_long.argtypes, set_long.restype = [w.HWND, ctypes.c_int, ctypes.c_void_p], ctypes.c_void_p
+        u32.CallWindowProcW.argtypes = [ctypes.c_void_p, w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+        u32.CallWindowProcW.restype = lresult
+        u32.ChangeWindowMessageFilterEx.argtypes = [w.HWND, w.UINT, w.DWORD, ctypes.c_void_p]
+        sh32.DragAcceptFiles.argtypes, sh32.DragAcceptFiles.restype = [w.HWND, w.BOOL], None
+        sh32.DragQueryFileW.argtypes = [ctypes.c_void_p, w.UINT, ctypes.c_void_p, w.UINT]
+        sh32.DragQueryFileW.restype = w.UINT
+        sh32.DragFinish.argtypes, sh32.DragFinish.restype = [ctypes.c_void_p], None
+        gwl_wndproc = -4
+
+        def proc(hwnd, msg, wp, lp):
+            if msg == WM_DROPFILES:
+                try:
+                    self.on_drop(self._paths(wp))
+                finally:
+                    sh32.DragFinish(wp)
+                return 0
+            if msg == WM_NCDESTROY:
+                set_long(hwnd, gwl_wndproc, self.old)
+            return u32.CallWindowProcW(self.old, hwnd, msg, wp, lp)
+        self.proc = proc_t(proc)           # 必须保持引用，被回收后系统会调用到无效地址
+        self.old = set_long(self.hwnd, gwl_wndproc, ctypes.cast(self.proc, ctypes.c_void_p))
+        if not self.old:
+            raise OSError(f"SetWindowLongPtr 失败（错误码 {ctypes.get_last_error()}）")
+        # 本工具以管理员身份运行时，放行普通权限的资源管理器发来的拖放消息
+        for m in (WM_DROPFILES, 0x004A, 0x0049):
+            u32.ChangeWindowMessageFilterEx(self.hwnd, m, 1, None)
+        sh32.DragAcceptFiles(self.hwnd, True)
+
+    def _paths(self, hdrop):
+        out = []
+        for i in range(self.sh32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)):
+            n = self.sh32.DragQueryFileW(hdrop, i, None, 0) + 1
+            buf = self.ct.create_unicode_buffer(n)
+            self.sh32.DragQueryFileW(hdrop, i, buf, n)
+            out.append(buf.value)
+        return out
+
+
 def file_type(e):
     if e.attrs.is_link:
         return "链接（目录）" if e.opens_as_dir else ("链接" if e.target else "失效链接")
@@ -1326,6 +1386,12 @@ class App:
                         ("<Control-v>", lambda _e: self.paste_here()), ("<Control-a>", self._select_all)):
             self.list.bind(seq, fn)
         main.add(rf, weight=1)
+        self.drop = None
+        if os.name == "nt":
+            try:
+                self.drop = FileDrop(self.list, lambda paths: self.events.put((self._on_drop, paths)))
+            except (OSError, AttributeError) as e:
+                self.events.put((lambda x: self.status(f"拖拽上传不可用：{x}"), e))
         for seq, fn in (("<F5>", self.refresh), ("<Alt-Left>", self.go_back), ("<Alt-Right>", self.go_forward),
                         ("<Alt-Up>", self.go_up)):
             root.bind(seq, lambda _e, f=fn: f())
@@ -1869,13 +1935,29 @@ class App:
     def _upload(self, paths):
         if not paths or not self.path:
             return
+        names = [os.path.basename(p.rstrip("\\/")) for p in paths]
+        if not all(names):
+            self.error("上传", "不能上传整个磁盘")
+            return
+        if len(set(names)) < len(names):   # 从搜索结果拖入时可能来自不同目录，覆盖模式下会互相覆盖
+            self.error("上传", "所选项目中有重名，请分次上传")
+            return
         have = {e.name for e in self.all_entries}
-        over = self._ask_overwrite([n for n in (os.path.basename(p.rstrip("\\/")) for p in paths) if n in have])
+        over = self._ask_overwrite([n for n in names if n in have])
         if over is None:
             return
         self._remember_local(os.path.dirname(paths[0]))
         srv, rdir = self.server(), self.path
         self._add_task(f"上传 {self._title(paths)}", rdir, lambda job: upload(srv, paths, rdir, job, over))
+
+    def _on_drop(self, paths):
+        """拖入的文件上传到当前目录；有对话框打开时忽略。"""
+        if self.root.grab_current() or (os.name == "nt" and self.root.attributes("-disabled")):
+            return
+        if not self.path:
+            self.status("请先打开服务器目录")
+            return
+        self._upload(paths)
 
     def upload_files(self):
         self._upload(list(filedialog.askopenfilenames(parent=self.root, initialdir=self.cfg["local_dir"] or None)))
@@ -2276,7 +2358,14 @@ def selftest():
         noisy = [sys.executable, "-c", "print('welcome to server'); input()"]
         check("非 SFTP 输出可识别", raises(lambda: Sftp(noisy), ConnLost))
 
-        # 4. 完整文件操作
+        # 4. 拖放：投递一条真实的 WM_DROPFILES 消息
+        if os.name == "nt" and tk is not None:
+            want = ["C:\\a b\\中文.txt", "D:\\dir"]
+            check("接收资源管理器拖放", _selftest_drop(want) == want)
+        else:
+            print("SKIP 拖放（仅 Windows）")
+
+        # 5. 完整文件操作
         exe = find_sftp_server()
         if not exe:
             print("SKIP 文件操作（本机没有可用的 sftp-server）")
@@ -2286,6 +2375,36 @@ def selftest():
         shutil.rmtree(tmp, ignore_errors=True)
     print("ALL PASS" if not failures else f"{len(failures)} FAILED")
     return 1 if failures else 0
+
+
+def _selftest_drop(paths):
+    import ctypes
+    from ctypes import wintypes as w
+    k32, u32 = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
+    k32.GlobalAlloc.argtypes, k32.GlobalAlloc.restype = [w.UINT, ctypes.c_size_t], ctypes.c_void_p
+    k32.GlobalLock.argtypes, k32.GlobalLock.restype = [ctypes.c_void_p], ctypes.c_void_p
+    k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    u32.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+    # DROPFILES 结构：路径偏移 20、坐标、fNC、fWide=1，其后为双 NUL 结尾的 UTF-16 路径表
+    data = struct.pack("<IiiII", 20, 0, 0, 0, 1) + ("\0".join(paths) + "\0\0").encode("utf-16-le")
+    got = queue.Queue()
+    root = tk.Tk()
+    try:
+        tree = ttk.Treeview(root)
+        tree.pack()
+        root.update()
+        drop = FileDrop(tree, got.put)
+        h = k32.GlobalAlloc(0x42, len(data))
+        ctypes.memmove(k32.GlobalLock(h), data, len(data))
+        k32.GlobalUnlock(h)
+        u32.PostMessageW(drop.hwnd, WM_DROPFILES, h, 0)
+        end = time.monotonic() + 5
+        while got.empty() and time.monotonic() < end:
+            root.update()
+            time.sleep(0.01)
+        return None if got.empty() else got.get()
+    finally:
+        root.destroy()
 
 
 def _selftest_ops(exe, tmp, check, raises):
