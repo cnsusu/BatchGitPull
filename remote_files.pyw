@@ -15,6 +15,7 @@ RemoteFiles —— 用已保存的 SSH 密钥浏览和管理服务器上的文�
 """
 
 import json
+import math
 import os
 import posixpath
 import queue
@@ -33,7 +34,7 @@ from collections import deque
 
 try:
     import tkinter as tk
-    from tkinter import filedialog, messagebox, simpledialog, ttk
+    from tkinter import filedialog, messagebox, ttk
     from tkinter import font as tkfont
 except ImportError:
     tk = None
@@ -1507,6 +1508,10 @@ def file_type(e):
     return f"{show(ext[1:]).upper()} 文件" if len(ext) > 1 else "文件"
 
 
+BG, CARD, LINE, TEXT, MUTED = "#f4f6f9", "#ffffff", "#dde2e8", "#1f2328", "#5f6b76"
+ACCENT, SELECTED, HOVER = "#0f6cbd", "#dcebfa", "#e6eaf0"
+
+
 class App:
     COLS = (("#0", "名称", 330), ("mtime", "修改时间", 150), ("type", "类型", 110), ("size", "大小", 90),
             ("mode", "权限", 110), ("owner", "属主", 130))
@@ -1550,7 +1555,7 @@ class App:
 
     # ---- 界面构建 ----
     def _setup_style(self):
-        # 保持单文件可移植，主题只使用 Tk 内置资源；尺寸与其他工具一致。
+        # 保持单文件可移植：基于内置 clam 主题，圆角等图形由 _skin 用代码绘制。
         root, px = self.root, self.px
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         limit_w, limit_h = sw - px(32), sh - px(100)
@@ -1563,37 +1568,139 @@ class App:
             tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
         tkfont.nametofont("TkFixedFont").configure(family="Consolas", size=10)
         pad_v = px(2 if compact else 4)
-        row_h = tkfont.nametofont("TkDefaultFont").metrics("linespace") + px(6 if compact else 10)
+        row_h = tkfont.nametofont("TkDefaultFont").metrics("linespace") + px(6 if compact else 12)
         bold = ("Microsoft YaHei UI", 10, "bold")
         style = ttk.Style(root)
         style.theme_use("clam")
-        bg = style.lookup(".", "background")
-        root.configure(bg=bg)
-        root.option_add("*Toplevel.background", bg)
-        style.configure(".", font="TkDefaultFont")
-        style.configure("TButton", width=-4, padding=(px(10), pad_v))
-        for name in ("TEntry", "TCombobox"):
-            style.configure(name, padding=(px(6), pad_v + 1))
+        root.configure(bg=BG)
+        root.option_add("*Toplevel.background", BG)
+        style.configure(".", font="TkDefaultFont", background=BG, foreground=TEXT, troughcolor=CARD,
+                        selectbackground=ACCENT, selectforeground="#ffffff", insertcolor=TEXT)
+        style.map(".", foreground=[("disabled", "#a5adb6")])
+        style.configure("TButton", width=-4, padding=(px(8), pad_v - 1), anchor="center")
+        style.configure("Tool.TButton", padding=(px(5), pad_v - 1))
+        style.configure("Accent.TButton", foreground="#ffffff")
+        style.map("Accent.TButton", foreground=[("disabled", "#ffffff")])
+        style.configure("TEntry", padding=(px(5), pad_v))
         style.configure("Section.TLabel", font=bold, padding=(0, px(3)))
-        style.configure("TCheckbutton", indicatorsize=px(15), indicatormargin=(0, 0, px(6), 0))
-        style.configure("Treeview", rowheight=row_h, font="TkDefaultFont")
-        style.configure("Treeview.Heading", font=bold, padding=(px(6), pad_v + px(1)))
-        style.map("Treeview", background=[("selected", "#cce4f7")], foreground=[("selected", "#1a1a1a")])
-        style.configure("Nav.Treeview", indent=px(18), bordercolor="#c8c8c8", lightcolor="#ffffff")
-        style.configure("Sash", sashthickness=px(8), gripcount=0)
-        style.configure("TScrollbar", arrowsize=px(13))
+        style.configure("Status.TLabel", foreground=MUTED)
+        style.map("TCheckbutton", background=[])
+        style.configure("Card.TFrame", background=CARD, relief="solid", borderwidth=1, bordercolor=LINE,
+                        lightcolor=CARD, darkcolor=CARD)
+        style.configure("Treeview", rowheight=row_h, font="TkDefaultFont", background=CARD, fieldbackground=CARD,
+                        bordercolor=CARD, lightcolor=CARD, darkcolor=CARD, borderwidth=0)
+        style.map("Treeview", background=[("selected", SELECTED)], foreground=[("selected", TEXT)],
+                  bordercolor=[], lightcolor=[])
+        style.configure("Treeview.Heading", font="TkDefaultFont", foreground=MUTED, background=CARD, relief="flat",
+                        bordercolor=LINE, lightcolor=CARD, darkcolor=CARD, padding=(px(2), pad_v + px(2)))
+        style.map("Treeview.Heading", background=[("active", HOVER)], relief=[])
+        style.configure("Nav.Treeview", indent=px(18))
+        style.configure("Sash", sashthickness=px(10), gripcount=0, background=BG, bordercolor=BG, lightcolor=BG)
+        style.configure("TPanedwindow", background=BG)
+        self._skin(style)
         root.option_add("*Text.borderWidth", 0)
+        root.option_add("*Text.highlightThickness", 0)
         root.option_add("*Text.padX", px(10))
         root.option_add("*Text.padY", px(7))
 
+    def _skin(self, style):
+        """用代码绘制圆角按钮、输入框、复选框和滚动条，作为可拉伸的图片元素。"""
+        px, self.skin = self.px, []            # skin 保持图片引用，被回收后控件会变空白
+
+        def rgb(c):
+            return [int(c[i:i + 2], 16) for i in (1, 3, 5)]
+
+        def box(fill, border=None, back=BG, radius=5, size=None, mark=()):
+            """圆角矩形；边缘与背景色 back 混合来抗锯齿。mark 为叠加的折线（0~1 坐标）。"""
+            rad, line = px(radius), max(1, px(1))
+            n = size or 2 * rad + 4
+            f, b, k = rgb(fill), rgb(border or fill), rgb(back)
+            pts = [(x * n, y * n) for x, y in mark]
+
+            def mix(c1, c2, t):
+                t = min(1.0, max(0.0, t))
+                return [u + (v - u) * t for u, v in zip(c1, c2)]
+
+            def color(x, y):
+                qx, qy = abs(x - n / 2) - (n / 2 - rad), abs(y - n / 2) - (n / 2 - rad)
+                d = math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - rad
+                c = mix(mix(k, b, 0.5 - d), f, 0.5 - d - line)
+                for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+                    t = ((x - x1) * (x2 - x1) + (y - y1) * (y2 - y1)) / ((x2 - x1) ** 2 + (y2 - y1) ** 2)
+                    t = min(1.0, max(0.0, t))
+                    dist = math.hypot(x - x1 - t * (x2 - x1), y - y1 - t * (y2 - y1))
+                    c = mix(c, (255, 255, 255), 0.5 + 0.9 * self.scale - dist)
+                return "#%02x%02x%02x" % tuple(round(v) for v in c)
+            img = tk.PhotoImage(master=self.root, width=n, height=n)
+            img.put(" ".join("{" + " ".join(color(x + .5, y + .5) for x in range(n)) + "}" for y in range(n)))
+            self.skin.append(img)
+            return img
+
+        def button(name, normal, hover, pressed, disabled):
+            el = name + ".box"
+            style.element_create(el, "image", box(*normal), ("disabled", box(*disabled)), ("pressed", box(*pressed)),
+                                 ("active", box(*hover)), ("focus", box(normal[0], ACCENT)),
+                                 border=px(5) + 1, padding=px(3), sticky="nswe")
+            style.layout(name, [(el, {"sticky": "nswe", "children": [("Button.padding", {
+                "sticky": "nswe", "children": [("Button.label", {"sticky": "nswe"})]})]})])
+        button("TButton", (CARD, "#cfd6de"), (HOVER, "#c3ccd6"), ("#d6dde5", "#b8c2cd"), (BG, LINE))
+        button("Tool.TButton", (BG,), (HOVER,), ("#d6dde5",), (BG,))
+        button("Accent.TButton", (ACCENT,), ("#2b7fca",), ("#0c5a9e",), ("#a9c8e4",))
+
+        style.element_create("Modern.field", "image", box(CARD, "#cfd6de"), ("disabled", box(BG, LINE)),
+                             ("focus", box(CARD, ACCENT)), border=px(5) + 1, padding=px(2), sticky="nswe")
+        style.layout("TEntry", [("Modern.field", {"sticky": "nswe", "children": [("Entry.padding", {
+            "sticky": "nswe", "children": [("Entry.textarea", {"sticky": "nswe"})]})]})])
+
+        n, tick = px(16), ((.25, .52), (.43, .7), (.76, .33))
+        style.element_create("Modern.check", "image", box(CARD, "#9aa5b1", radius=3, size=n),
+                             ("selected", "active", box("#2b7fca", radius=3, size=n, mark=tick)),
+                             ("selected", box(ACCENT, radius=3, size=n, mark=tick)),
+                             ("active", box(CARD, ACCENT, radius=3, size=n)),
+                             ("focus", box(CARD, ACCENT, radius=3, size=n)), sticky="")
+        style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+            ("Modern.check", {"side": "left", "sticky": ""}),
+            ("Checkbutton.label", {"side": "left", "sticky": "nswe"})]})])
+        style.configure("TCheckbutton", padding=px(3))
+
+        n = px(10)                             # 滚动条：无箭头，圆头滑块
+        thumb = [box(c, back=CARD, radius=4, size=n, border=CARD) for c in ("#c3cad2", "#98a3af")]
+        for way, along in (("Vertical", "ns"), ("Horizontal", "we")):
+            el = f"Modern.{way}.thumb"
+            style.element_create(el, "image", thumb[0], ("pressed", thumb[1]), ("active", thumb[1]),
+                                 border=n // 2 - 1, sticky="nswe")
+            style.layout(f"{way}.TScrollbar", [(f"{way}.Scrollbar.trough", {"sticky": along, "children": [
+                (el, {"expand": "1", "sticky": "nswe"})]})])
+        style.configure("TScrollbar", troughcolor=CARD, bordercolor=CARD, lightcolor=CARD, darkcolor=CARD,
+                        background=CARD)
+
     def _icons(self):
         """列表图标用代码绘制，不依赖资源文件和 emoji 字体。"""
-        u = max(1, round(self.scale))
+        u = self.scale
+
+        def canvas():
+            return tk.PhotoImage(master=self.root, width=round(20 * u), height=round(16 * u))
 
         def draw(rects):
-            img = tk.PhotoImage(master=self.root, width=20 * u, height=16 * u)
+            img = canvas()
             for color, x1, y1, x2, y2 in rects:
-                img.put(color, to=(x1 * u, y1 * u, x2 * u, y2 * u))
+                x, y = round(x1 * u), round(y1 * u)
+                img.put(color, to=(x, y, max(x + 1, round(x2 * u)), max(y + 1, round(y2 * u))))
+            return img
+
+        def chevron(down):
+            """展开箭头：两条 45 度线段，边缘与白底混合抗锯齿，其余像素透明。"""
+            img = canvas()
+            for y in range(img.height()):
+                for x in range(img.width()):
+                    a, b = (x + .5) / u - 8, (y + .5) / u - 8
+                    if down:
+                        a, b = b, a
+                    a, b = a - 2, abs(b)           # 尖端移到原点，线段沿 (-1, 1) 方向，长 4
+                    t = min(4.0, max(0.0, (b - a) / 2))
+                    v = min(1.0, .5 + (.7 - math.hypot(a + t, b - t)) * u)
+                    if v > 0.05:
+                        img.put("#%02x%02x%02x" % tuple(round(255 + (c - 255) * v) for c in (95, 107, 118)), (x, y))
             return img
         self.icon_dir = draw((("#d9a02b", 1, 2, 7, 5), ("#d9a02b", 1, 4, 15, 14), ("#f7cf66", 2, 6, 14, 13)))
         self.icon_file = draw((("#7d8590", 3, 1, 13, 15), ("#ffffff", 4, 2, 12, 14), ("#aeb6bf", 6, 5, 10, 6),
@@ -1601,9 +1708,7 @@ class App:
         self.icon_server = draw((("#4a6785", 1, 2, 15, 7), ("#4a6785", 1, 9, 15, 14), ("#8fd694", 3, 4, 5, 5),
                                  ("#8fd694", 3, 11, 5, 12), ("#c3d0dd", 8, 4, 13, 5), ("#c3d0dd", 8, 11, 13, 12)))
         # 目录树的展开箭头。Treeview 用 user1 表示已展开、user2 表示没有子项
-        right = [("#5f6b76", 5 + min(i, 8 - i), 4 + i, 7 + min(i, 8 - i), 5 + i) for i in range(9)]
-        down = [("#5f6b76", 3 + i, 6 + min(i, 8 - i), 4 + i, 8 + min(i, 8 - i)) for i in range(9)]
-        self.arrows = draw(right), draw(down), draw(())
+        self.arrows = chevron(False), chevron(True), canvas()
         style = ttk.Style(self.root)
         style.element_create("Nav.indicator", "image", self.arrows[0], ("user2", self.arrows[2]),
                              ("user1", self.arrows[1]))
@@ -1612,8 +1717,10 @@ class App:
             ("Treeitem.text", {"side": "left", "sticky": ""})]})])
 
     def _tree(self, parent, **kw):
-        t = ttk.Treeview(parent, **kw)
-        sb = ttk.Scrollbar(parent, orient="vertical", command=t.yview)
+        card = ttk.Frame(parent, style="Card.TFrame", padding=max(1, self.px(1)))
+        card.pack(fill="both", expand=True)
+        t = ttk.Treeview(card, **kw)
+        sb = ttk.Scrollbar(card, orient="vertical", command=t.yview)
         t.configure(yscrollcommand=auto_scroll(sb, t, side="right", fill="y"))
         t.pack(side="left", fill="both", expand=True)
         return t
@@ -1623,10 +1730,10 @@ class App:
 
         nav = ttk.Frame(root, padding=(pad, pad, pad, 0))
         nav.pack(fill="x")
-        self.b_back = ttk.Button(nav, text="←", command=self.go_back)
-        self.b_fwd = ttk.Button(nav, text="→", command=self.go_forward)
-        self.b_up = ttk.Button(nav, text="↑", command=self.go_up)
-        self.b_refresh = ttk.Button(nav, text="刷新", command=self.refresh)
+        self.b_back = ttk.Button(nav, text="←", command=self.go_back, style="Tool.TButton")
+        self.b_fwd = ttk.Button(nav, text="→", command=self.go_forward, style="Tool.TButton")
+        self.b_up = ttk.Button(nav, text="↑", command=self.go_up, style="Tool.TButton")
+        self.b_refresh = ttk.Button(nav, text="刷新", command=self.refresh, style="Tool.TButton")
         for b in (self.b_back, self.b_fwd, self.b_up, self.b_refresh):
             b.pack(side="left", padx=(0, gap))
         self.v_filter = tk.StringVar()
@@ -1648,14 +1755,16 @@ class App:
                    ("权限", self.chmod_sel, "sel"), ("终端", self.open_terminal, "dir"))
         self.buttons = []
         for text, cmd, need in actions:
-            b = ttk.Button(bar, text=text, command=cmd)
-            b.pack(side="left", padx=(0, gap))
+            if text in ("新建文件夹", "复制", "重命名", "终端"):       # 分组
+                tk.Frame(bar, bg=LINE, width=max(1, self.px(1))).pack(side="left", fill="y", padx=gap, pady=gap)
+            b = ttk.Button(bar, text=text, command=cmd, style="Tool.TButton")
+            b.pack(side="left", padx=(0, self.px(2)))
             self.buttons.append((b, need))
         self.v_hidden = tk.BooleanVar(value=self.cfg["show_hidden"])
-        ttk.Checkbutton(bar, text="隐藏文件", variable=self.v_hidden, command=self._render).pack(side="right")
+        ttk.Checkbutton(bar, text=" 隐藏文件", variable=self.v_hidden, command=self._render).pack(side="right")
 
         self.v_status = tk.StringVar()
-        ttk.Label(root, textvariable=self.v_status, padding=(pad, 2, pad, gap)).pack(side="bottom", fill="x")
+        ttk.Label(root, textvariable=self.v_status, style="Status.TLabel", padding=(pad, 2, pad, gap)).pack(side="bottom", fill="x")
         # 左侧目录树占满高度，右侧上为文件列表、下为任务
         main = self.panes = ttk.PanedWindow(root, orient="horizontal")
         main.pack(fill="both", expand=True, padx=pad, pady=gap)
@@ -2139,7 +2248,7 @@ class App:
         self.bg(lambda: fn(srv.sftp()), lambda _r: finish(), fail)
 
     def _ask_name(self, title, initial=""):
-        name = simpledialog.askstring(title, "名称", initialvalue=initial, parent=self.root)
+        name = NameDialog(self, title, initial).result
         if name is None:
             return None
         try:
@@ -2512,6 +2621,45 @@ class App:
         self.root.mainloop()
 
 
+def center(top, root):
+    """把对话框放到主窗口中央。"""
+    top.update_idletasks()
+    x = root.winfo_rootx() + (root.winfo_width() - top.winfo_reqwidth()) // 2
+    y = root.winfo_rooty() + (root.winfo_height() - top.winfo_reqheight()) // 3
+    top.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+
+class NameDialog:
+    """名称输入框：result 为输入内容，取消为 None。"""
+
+    def __init__(self, app, title, initial=""):
+        self.result = None
+        top = self.top = tk.Toplevel(app.root)
+        top.title(title)
+        top.transient(app.root)
+        top.resizable(False, False)
+        frm = ttk.Frame(top, padding=app.px(16))
+        frm.pack()
+        ttk.Label(frm, text="名称").pack(anchor="w")
+        self.v_name = tk.StringVar(value=initial)
+        e = ttk.Entry(frm, textvariable=self.v_name, width=44)
+        e.pack(fill="x", pady=(app.px(6), app.px(16)))
+        ttk.Button(frm, text="取消", command=top.destroy).pack(side="right")
+        ttk.Button(frm, text="确定", command=self.ok, style="Accent.TButton").pack(side="right", padx=app.px(6))
+        top.bind("<Return>", lambda _e: self.ok())
+        top.bind("<Escape>", lambda _e: top.destroy())
+        center(top, app.root)
+        top.grab_set()
+        e.focus_set()
+        e.selection_range(0, "end")
+        e.icursor("end")
+        top.wait_window()
+
+    def ok(self):
+        self.result = self.v_name.get()
+        self.top.destroy()
+
+
 class ModeDialog:
     """权限对话框：result 为新权限位，取消为 None。"""
 
@@ -2540,11 +2688,12 @@ class ModeDialog:
         e.bind("<KeyRelease>", self._from_oct)
         btns = ttk.Frame(frm)
         btns.grid(row=5, column=0, columnspan=4, sticky="e", pady=(app.px(12), 0))
-        self.b_ok = ttk.Button(btns, text="确定", command=self.ok)
+        self.b_ok = ttk.Button(btns, text="确定", command=self.ok, style="Accent.TButton")
         self.b_ok.pack(side="left", padx=app.px(6))
         ttk.Button(btns, text="取消", command=top.destroy).pack(side="left")
         top.bind("<Return>", lambda _e: self.ok())
         top.bind("<Escape>", lambda _e: top.destroy())
+        center(top, app.root)
         top.grab_set()
         e.focus_set()
         top.wait_window()
@@ -2582,7 +2731,7 @@ class Editor:
         top.geometry(f"{app.px(900)}x{app.px(640)}")
         bar = ttk.Frame(top, padding=app.px(6))
         bar.pack(fill="x")
-        self.b_save = ttk.Button(bar, text="保存", command=self.save)
+        self.b_save = ttk.Button(bar, text="保存", command=self.save, style="Accent.TButton")
         self.b_save.pack(side="left")
         self.v_info = tk.StringVar(value=f"{doc.encoding}    {'CRLF' if doc.crlf else 'LF'}")
         ttk.Label(bar, textvariable=self.v_info).pack(side="right")
