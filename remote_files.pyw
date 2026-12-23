@@ -304,7 +304,7 @@ def fmt_size(n):
 # ---------------------------------------------------------------------------
 
 INIT, VERSION, OPEN, CLOSE, READ, WRITE, LSTAT, FSTAT, SETSTAT, FSETSTAT, OPENDIR, READDIR, REMOVE, MKDIR, \
-    RMDIR, REALPATH, STAT, RENAME, READLINK = range(1, 20)
+    RMDIR, REALPATH, STAT, RENAME, READLINK, SYMLINK = range(1, 21)
 STATUS, HANDLE, DATA, NAME, ATTRS = range(101, 106)
 EXTENDED = 200
 F_READ, F_WRITE, F_CREAT, F_TRUNC, F_EXCL = 0x01, 0x02, 0x08, 0x10, 0x20
@@ -573,8 +573,17 @@ class Sftp:
     def setstat(self, path, **kw):
         self.call(SETSTAT, pstr(path) + pattrs(**kw))
 
-    def mkdir(self, path):
-        self.call(MKDIR, pstr(path) + pattrs())
+    def mkdir(self, path, mode=None):
+        self.call(MKDIR, pstr(path) + pattrs(mode=mode))
+
+    def readlink(self, path):
+        r = self.call(READLINK, pstr(path))
+        r.u32()
+        return _s(r.str())
+
+    def symlink(self, target, path):
+        """OpenSSH 的参数顺序与协议草案相反：先目标、后链接路径。"""
+        self.call(SYMLINK, pstr(target) + pstr(path))
 
     def rmdir(self, path):
         self.call(RMDIR, pstr(path))
@@ -600,8 +609,8 @@ class Sftp:
                 raise
         self.call(RENAME, pstr(src) + pstr(dst))
 
-    def open(self, path, flags):
-        return self.call(OPEN, pstr(path) + struct.pack(">I", flags) + pattrs()).str()
+    def open(self, path, flags, mode=None):
+        return self.call(OPEN, pstr(path) + struct.pack(">I", flags) + pattrs(mode=mode)).str()
 
     def close_handle(self, h):
         self.call(CLOSE, pstr(h))
@@ -680,37 +689,54 @@ class Sftp:
         finally:
             self._close_quietly(h)
 
-    def write_from(self, path, read, flags, token=None, progress=None, truncate=False):
+    def write_from(self, path, read, flags, token=None, progress=None, truncate=False, mode=None):
         """read(n) 返回空表示结束。truncate=True 时写完再截断到新长度（覆盖原文件用）。"""
-        h = self.open(path, flags)
-        ok = False
-        try:
-            q, off = deque(), 0
-
-            def ack():
-                n, slot = q.popleft()
-                self.wait(slot, token)
-                if progress:
-                    progress(n)
+        with Writer(self, path, flags, token, progress, mode) as w:
             while True:
                 data = read(CHUNK)
                 if not data:
                     break
-                if len(q) >= WINDOW:
-                    ack()
-                q.append((len(data), self.send(WRITE, pstr(h) + struct.pack(">Q", off) + pstr(data))))
-                off += len(data)
-            while q:
-                ack()
-            if truncate:
-                self.call(FSETSTAT, pstr(h) + pattrs(size=off))
-            ok = True
-            return off
-        finally:
-            if ok:
-                self.close_handle(h)       # 关闭时才报的写入错误（如配额）不能丢
-            else:
-                self._close_quietly(h)
+                w.write(data)
+            w.finish(truncate)
+            return w.off
+
+
+class Writer:
+    """流水线写文件：write() 逐块推入，finish() 等全部确认并关闭；未 finish 就退出视为中止。"""
+
+    def __init__(self, sftp, path, flags, token=None, progress=None, mode=None):
+        self.s, self.token, self.progress = sftp, token, progress
+        self.q, self.off, self.done = deque(), 0, False
+        self.h = sftp.open(path, flags, mode)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        if not self.done:
+            self.s._close_quietly(self.h)
+
+    def _ack(self):
+        n, slot = self.q.popleft()
+        self.s.wait(slot, self.token)
+        if self.progress:
+            self.progress(n)
+
+    def write(self, data):
+        if not data:
+            return
+        if len(self.q) >= WINDOW:
+            self._ack()
+        self.q.append((len(data), self.s.send(WRITE, pstr(self.h) + struct.pack(">Q", self.off) + pstr(data))))
+        self.off += len(data)
+
+    def finish(self, truncate=False):
+        while self.q:
+            self._ack()
+        if truncate:
+            self.s.call(FSETSTAT, pstr(self.h) + pattrs(size=self.off))
+        self.done = True
+        self.s.close_handle(self.h)        # 关闭时才报的写入错误（如配额）不能丢
 
 
 # ---------------------------------------------------------------------------
@@ -852,7 +878,8 @@ def upload(server, locals_, rdir, job, overwrite=False):
         try:
             with open(src, "rb") as f:
                 mtime = os.fstat(f.fileno()).st_mtime
-                s.write_from(part, f.read, F_WRITE | F_CREAT | F_EXCL, job.token, job.add_bytes)
+                s.write_from(part, f.read, F_WRITE | F_CREAT | F_EXCL, job.token, job.add_bytes,
+                             mode=None if old is None else 0o600)   # 原文件可能是私密的，完成后再恢复权限
             if old is not None:
                 if old.uid is not None:
                     try:
@@ -1070,6 +1097,129 @@ def paste(server, items, rdir, move, job):
             job.fail(src, e)
 
 
+def _same_machine(src, dst, rdir):
+    """两条记录是否指向同一台机器：在目标目录建一个随机名目录，看源连接能否看到。"""
+    probe = _part_name(rdir, "")
+    dst.mkdir(probe)
+    try:
+        return src.exists(probe)
+    except SftpError:
+        return True                        # 无法确认时按同一台处理（更安全）
+    finally:
+        dst.rmdir(probe)
+
+
+def transfer(src_srv, items, dst_srv, rdir, move, job):
+    """跨服务器复制/移动，数据经本机内存中转，不落盘。items: [(源路径, 是否目录)]。
+    与 paste 规则一致：永不覆盖，复制遇重名自动改名，移动遇重名报错。
+    符号链接原样重建；保留权限和修改时间，属主为目标服务器的登录账号。"""
+    def connect(srv):
+        try:
+            return srv.sftp("transfer")
+        except ConnLost as e:
+            raise ConnLost(f"{srv.host.alias}：{e}")
+    src, dst = connect(src_srv), connect(dst_srv)
+    taken = {e.name for e in dst.listdir(rdir, job.token)}
+
+    def copy_file(a, b, attrs):
+        part = _part_name(posixpath.dirname(b), "")
+        try:
+            with Writer(dst, part, F_WRITE | F_CREAT | F_EXCL, job.token, job.add_bytes, 0o600) as w:
+                src.read_to(a, w.write, job.token)
+                w.finish()
+            if move:                       # 源文件随后会被删除，复制期间有变化就不能算成功
+                now = src.lstat(a)
+                if (now.size, now.mtime) != (attrs.size, attrs.mtime):
+                    raise RfError("源文件在复制过程中被修改")
+            finish_attrs(part, attrs)
+            dst.rename(part, b)
+        except BaseException:
+            try:
+                dst.remove(part)
+            except RfError:
+                pass
+            raise
+
+    def finish_attrs(p, attrs):
+        # 属主已改变，不带 setuid/setgid/sticky 位
+        dst.setstat(p, mode=None if attrs.mode is None else attrs.mode & 0o777, mtime=attrs.mtime)
+
+    def copy(a, b, attrs, files, dirs):
+        """返回是否完整复制。files / dirs 收集已复制的源路径，移动时只删除这些。"""
+        job.check()
+        job.current = show(posixpath.basename(a))
+        try:
+            if attrs.is_link:
+                dst.symlink(src.readlink(a), b)
+            elif attrs.is_dir:
+                entries = src.listdir(a, job.token)
+                dst.mkdir(b, 0o700)
+                ok = True
+                for e in entries:
+                    ok = copy(rjoin(a, e.name), rjoin(b, e.name), e.attrs, files, dirs) and ok
+                finish_attrs(b, attrs)     # 最后设置：只读目录要先写完内容，写入也会改变修改时间
+                dirs.append(a)
+                return ok
+            elif attrs.is_file:
+                copy_file(a, b, attrs)
+            else:
+                job.skip(a, "不是普通文件")
+                return False
+        except ConnLost:
+            raise
+        except RfError as e:
+            job.fail(a, e)
+            return False
+        files.append(a)
+        job.done += 1
+        return True
+
+    def remove_source(path, files, dirs):
+        """逐个删除已复制的项；复制后新出现的文件不会被删，目录因此非空而保留。"""
+        for op, paths, step in ((REMOVE, files, WINDOW), (RMDIR, dirs, 1)):   # 目录须由内到外逐个删
+            for i in range(0, len(paths), step):
+                job.check()
+                for p, slot in [(p, src.send(op, pstr(p))) for p in paths[i:i + step]]:
+                    try:
+                        src.wait(slot)
+                    except SftpError as e:
+                        job.fail(p, f"已复制，但删除源失败：{e}")
+                        if op == RMDIR:
+                            return         # 上级目录必然也非空
+
+    try:
+        todo = []
+        for path, is_dir in items:
+            try:
+                if move:
+                    check_not_protected(path)
+                if is_dir and (rdir + "/").startswith(path.rstrip("/") + "/") and _same_machine(src, dst, rdir):
+                    raise RfError("目标目录是源目录本身或其子目录")
+                todo.append((path, src.lstat(path)))
+            except ConnLost:
+                raise
+            except RfError as e:
+                job.fail(path, e)
+        if not any(a.is_dir for _p, a in todo):
+            job.total = sum(a.size or 0 for _p, a in todo if a.is_file)
+        for path, attrs in todo:
+            name = posixpath.basename(path)
+            if name in taken:
+                if move:
+                    job.fail(path, "目标目录已有同名项")
+                    continue
+                name = copy_name(name, attrs.is_dir, taken)
+            taken.add(name)
+            files, dirs = [], []
+            if copy(path, rjoin(rdir, name), attrs, files, dirs) and move:
+                remove_source(path, files, dirs)
+            elif move:
+                job.fail(path, "未完整复制，源文件已保留")
+    except ConnLost as e:
+        lost = [x.host.alias for x, c in ((src_srv, src), (dst_srv, dst)) if not c.alive]
+        raise ConnLost(f"{'、'.join(lost)}：{e}" if lost else str(e))
+
+
 # ---------------------------------------------------------------------------
 # 文本编辑
 # ---------------------------------------------------------------------------
@@ -1242,6 +1392,8 @@ class App:
         self.entries = {}            # 右侧列表 iid -> Entry
         self.all_entries = []
         self.gen = 0                 # 导航序号，丢弃过期的列目录结果
+        self.loading = False         # 有导航正在进行
+        self.stale = False           # 导航期间内容有变化，完成后需再刷新一次
         self.back, self.forward = [], []
         self.sort_col, self.sort_desc = "#0", False
         self.clip = None             # (host.key, 是否移动, [(路径, 是否目录)])
@@ -1477,7 +1629,7 @@ class App:
             return False
         n = len(self.list.selection())
         return {"dir": True, "sel": n > 0, "one": n == 1,
-                "clip": self.clip is not None and self.clip[0] == self.host.key}[need]
+                "clip": self.clip is not None and self.clip[0] in self.servers}[need]
 
     def _update_controls(self):
         for b, need in self.buttons:
@@ -1630,6 +1782,7 @@ class App:
         srv = self.servers[key]
         self.gen += 1
         gen = self.gen
+        self.loading = True
         first = self.host is None or self.host.key != key
         self.status(f"正在连接 {srv.host.label}…" if first else "正在读取…")
 
@@ -1647,6 +1800,7 @@ class App:
         def ok(r):
             if gen != self.gen:
                 return
+            self.loading = False
             real, entries = r
             if history and self.path and (self.host.key, self.path) != (key, real):
                 self.back.append((self.host.key, self.path))
@@ -1662,13 +1816,18 @@ class App:
             if changed:
                 self.v_filter.set("")
             self._render(select, keep=not changed)
+            if self.stale:
+                self.auto_refresh()
 
         def fail(e):
             if gen != self.gen:
                 return
+            self.loading = False
             self.v_path.set(show(self.path))
             self._update_controls()
             self.status(f"{srv.host.label if first else show(path)}：{e}")
+            if self.stale:
+                self.auto_refresh()        # 仍停在原目录，补上推迟的刷新
             self.error("无法打开", e)
         self.bg(work, ok, fail)
 
@@ -1683,6 +1842,12 @@ class App:
                 text = rjoin(self.path, text)
             self.navigate(text)
             self.list.focus_set()
+
+    def auto_refresh(self, select=None):
+        """操作完成后的自动刷新；不打断用户正在进行的导航，推迟到它完成之后。"""
+        self.stale = self.loading
+        if not self.loading and self.path:
+            self.navigate(self.path, history=False, select=select)
 
     def refresh(self):
         self.reload_hosts()
@@ -1806,7 +1971,7 @@ class App:
 
         def finish():
             if self.host and (self.host.key, self.path) == where:
-                self.navigate(self.path, history=False, select=select)
+                self.auto_refresh(select)
 
         def fail(e):
             self.error("操作失败", e)
@@ -1911,12 +2076,17 @@ class App:
     def paste_here(self):
         if not self._allowed("clip"):
             return
-        _key, move, items = self.clip
-        srv, rdir = self.server(), self.path
+        key, move, items = self.clip
+        src, dst, rdir = self.server(key), self.server(), self.path
         if move:
             self.clip = None
-        self._add_task(f"{'移动' if move else '复制'} {self._title([p for p, _d in items])}", rdir,
-                       lambda job: paste(srv, items, rdir, move, job))
+        title = f"{'移动' if move else '复制'} {self._title([p for p, _d in items])}"
+        if src is dst:
+            self._add_task(title, {key}, lambda job: paste(dst, items, rdir, move, job))
+        else:
+            self._add_task(title, {key, dst.host.key} if move else {dst.host.key},
+                           lambda job: transfer(src, items, dst, rdir, move, job),
+                           f"{src.host.alias} → {dst.host.alias}")
         self._update_controls()
 
     # ---- 传输与删除 ----
@@ -1948,7 +2118,7 @@ class App:
             return
         self._remember_local(os.path.dirname(paths[0]))
         srv, rdir = self.server(), self.path
-        self._add_task(f"上传 {self._title(paths)}", rdir, lambda job: upload(srv, paths, rdir, job, over))
+        self._add_task(f"上传 {self._title(paths)}", {srv.host.key}, lambda job: upload(srv, paths, rdir, job, over))
 
     def _on_drop(self, paths):
         """拖入的文件上传到当前目录；有对话框打开时忽略。"""
@@ -1988,7 +2158,7 @@ class App:
         if over is None:
             return
         srv = self.server()
-        self._add_task(f"下载 {self._title([p for p, _d, _s in items])}", None,
+        self._add_task(f"下载 {self._title([p for p, _d, _s in items])}", (),
                        lambda job: download(srv, items, d, job, over))
 
     def delete_sel(self):
@@ -2007,19 +2177,20 @@ class App:
                                    default="no", parent=self.root):
             return
         srv = self.server()
-        self._add_task(f"删除 {self._title([p for p, _d in items])}", self.path, lambda job: delete(srv, items, job))
+        self._add_task(f"删除 {self._title([p for p, _d in items])}", {srv.host.key},
+                       lambda job: delete(srv, items, job))
 
     # ---- 任务 ----
-    def _add_task(self, title, rdir, fn):
-        """任务串行执行。rdir 为受影响的远端目录，结束后若仍在该服务器则刷新。"""
-        iid = self.task_list.insert("", "end", values=(f"{title}    [{self.host.alias}]", "等待中", "", ""))
+    def _add_task(self, title, affected, fn, where=None):
+        """任务串行执行。affected 为内容会变化的服务器 key，结束时若正在浏览其中之一则刷新。"""
+        iid = self.task_list.insert("", "end", values=(f"{title}    [{where or self.host.alias}]", "等待中", "", ""))
         self.task_list.see(iid)
         job = self.jobs[iid] = Job()
-        self.tasks.put((iid, job, fn, self.host.key if rdir else None))
+        self.tasks.put((iid, job, fn, affected))
 
     def _task_loop(self):
         while True:
-            iid, job, fn, key = self.tasks.get()
+            iid, job, fn, affected = self.tasks.get()
             err = None
             try:
                 job.check()
@@ -2029,7 +2200,7 @@ class App:
                 err = "已停止"
             except Exception as e:         # 任务线程不能因单个任务异常退出
                 err = str(e) if isinstance(e, (RfError, OSError)) else f"{type(e).__name__}: {e}"
-            self.events.put((self._task_done, (iid, job, key, err)))
+            self.events.put((self._task_done, (iid, job, affected, err)))
 
     @staticmethod
     def _progress(job):
@@ -2041,7 +2212,7 @@ class App:
         return "    ".join(parts)
 
     def _task_done(self, arg):
-        iid, job, key, err = arg
+        iid, job, affected, err = arg
         self.jobs.pop(iid, None)
         bad = err or job.errors
         status = "已停止" if err == "已停止" else "失败" if err else "部分失败" if job.errors and job.done \
@@ -2058,8 +2229,8 @@ class App:
         for title, items in (("失败", job.errors), ("跳过", job.skipped)):
             lines += [f"{title}（{len(items)}）", *items[:2000]] if items else []
         self.task_detail[iid] = "\n".join(lines)
-        if key and self.host and self.host.key == key:
-            self.navigate(self.path, history=False)
+        if self.host and self.host.key in affected:
+            self.auto_refresh()
 
     def _show_task(self, e):
         iid = self.task_list.identify_row(e.y)
@@ -2261,7 +2432,7 @@ class Editor:
                 end(time.strftime("已保存 %H:%M:%S"))
                 if self.app.host and self.app.host.key == self.srv.host.key \
                         and self.app.path == posixpath.dirname(self.path):
-                    self.app.navigate(self.app.path, history=False)
+                    self.app.auto_refresh()
                 return
             end("未保存")
             self.text.edit_modified(True)
@@ -2513,11 +2684,84 @@ def _selftest_ops(exe, tmp, check, raises):
         check("递归删除不进入链接", not os.path.exists(f"{rem}/d") and os.path.exists(f"{keep}/k") and not j.errors)
         check("拒绝删除系统目录", raises(lambda: delete(srv, [("/etc", True)], Job())))
 
+        _selftest_transfer(LocalServer, tmp, srv, put, get, check, raises)
+
         s.proc.kill()
         check("断线报错", raises(lambda: [s.realpath(".") for _ in range(50)], ConnLost))
         check("断线后自动重连", srv.sftp().realpath(rem) == rem)
     finally:
         srv.close()
+
+
+def _selftest_transfer(LocalServer, tmp, a, put, get, check, raises):
+    x, y = os.path.join(tmp, "x"), os.path.join(tmp, "y")
+    big = os.urandom(5 * 1024 * 1024 + 7)
+
+    def build():
+        for d in (x, y):
+            shutil.rmtree(d, ignore_errors=True)
+            os.mkdir(d)
+        put(f"{x}/d/sub/big", big)
+        put(f"{x}/d/key", b"k")
+        put(f"{x}/d/empty", b"")
+        os.chmod(f"{x}/d/key", 0o600)
+        os.symlink("key", f"{x}/d/link")
+        os.symlink("/", f"{x}/d/root")
+        os.chmod(f"{x}/d/sub", 0o555)
+        os.utime(f"{x}/d", (1600000000, 1600000000))
+
+    def mode(p):
+        return stat.S_IMODE(os.stat(p).st_mode)
+
+    def unlock():
+        for d in (x, y):
+            for base, _ds, _fs in os.walk(d):
+                os.chmod(base, 0o755)
+    b = LocalServer(Host("127.0.0.2", 22, "t"))
+    try:
+        build()
+        j = Job()
+        transfer(a, [(f"{x}/d", True)], b, y, False, j)
+        check("跨服务器复制目录", get(f"{y}/d/sub/big") == big and get(f"{y}/d/empty") == b"" and not j.errors
+              and os.path.exists(f"{x}/d/sub/big") and j.done == 5 and j.bytes == len(big) + 1)
+        check("跨服务器保留权限、时间、链接", mode(f"{y}/d/key") == 0o600 and mode(f"{y}/d/sub") == 0o555
+              and int(os.stat(f"{y}/d").st_mtime) == 1600000000
+              and os.readlink(f"{y}/d/link") == "key" and os.readlink(f"{y}/d/root") == "/")
+        j = Job()
+        transfer(a, [(f"{x}/d/key", False)], b, f"{y}/d", False, j)
+        transfer(a, [(f"{x}/d/key", False)], b, f"{y}/d", True, j)
+        check("跨服务器重名：复制改名、移动拒绝", get(f"{y}/d/key - 副本") == b"k" and len(j.errors) == 1
+              and os.path.exists(f"{x}/d/key"))
+        j = Job()
+        transfer(a, [(f"{x}/d", True)], b, f"{x}/d", False, j)
+        check("识别同一台机器，禁止复制进自身", len(j.errors) == 1 and len(os.listdir(f"{x}/d")) == 5)
+
+        unlock()
+        build()
+        os.chmod(f"{x}/d/sub", 0o755)
+        j = Job()
+        transfer(a, [(f"{x}/d", True)], b, y, True, j)
+        check("跨服务器移动", get(f"{y}/d/sub/big") == big and not os.path.exists(f"{x}/d") and not j.errors)
+
+        unlock()
+        build()
+        os.mkfifo(f"{x}/d/fifo")
+        j = Job()
+        transfer(a, [(f"{x}/d", True)], b, y, True, j)
+        check("移动不完整时保留全部源文件", get(f"{x}/d/sub/big") == big and os.path.exists(f"{x}/d/key") and j.errors)
+
+        j = Job()
+        real_add = j.add_bytes
+        j.add_bytes = lambda n: (real_add(n), j.token.set())
+        cancelled = raises(lambda: transfer(a, [(f"{x}/d/sub/big", False)], b, y, True, j), Cancelled)
+        check("取消跨服务器移动：源保留、临时文件清理", cancelled and get(f"{x}/d/sub/big") == big and os.listdir(y) == ["d"])
+        j = Job()
+        j.add_bytes = lambda n: b.sftp("transfer").proc.kill() if b.sftp("transfer").alive else None
+        check("目标断线：源保留并报错", raises(lambda: transfer(a, [(f"{x}/d/sub/big", False)], b, y, True, j), ConnLost)
+              and get(f"{x}/d/sub/big") == big)
+    finally:
+        unlock()
+        b.close()
 
 
 def main():
