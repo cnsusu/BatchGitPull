@@ -2124,6 +2124,213 @@ def set_dpi_awareness():
         pass
 
 
+# ---- 界面样式：四个工具各带一份相同的副本（须能单独复制运行），改动时同步替换整段 ----
+def apply_theme(root, scale, compact):
+    """现代浅色样式。基于内置 clam 主题，圆角等图形按屏幕缩放用代码绘制，不依赖资源文件。"""
+    import math
+    import tkinter as tk
+    from tkinter import font as tkfont, ttk
+    back, card, line, edge = "#f4f6f9", "#ffffff", "#dde2e8", "#cfd6de"
+    text, muted, accent, danger = "#1f2328", "#5f6b76", "#0f6cbd", "#c42b1c"
+    selected, hover, pressed = "#dcebfa", "#e6eaf0", "#d6dde5"
+    images = root.theme_images = []            # 保持图片引用，被回收后控件会变空白
+
+    def px(v):
+        return int(v * scale)
+
+    def rgb(c):
+        return [int(c[i:i + 2], 16) for i in (1, 3, 5)]
+
+    def mix(c1, c2, t):
+        t = min(1.0, max(0.0, t))
+        return [u + (v - u) * t for u, v in zip(c1, c2)]
+
+    def segment(x, y, a, b):
+        """点到线段的距离；两端相同时即到点的距离。"""
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        t = ((x - a[0]) * dx + (y - a[1]) * dy) / ((dx * dx + dy * dy) or 1)
+        t = min(1.0, max(0.0, t))
+        return math.hypot(x - a[0] - t * dx, y - a[1] - t * dy)
+
+    def paint(w, h, color, width=None):
+        """逐像素绘制 w×h 的图案；width 更大时右侧留透明。"""
+        img = tk.PhotoImage(master=root, width=width or w, height=h)
+        img.put(" ".join("{" + " ".join("#%02x%02x%02x" % tuple(round(v) for v in color(x + .5, y + .5))
+                                        for x in range(w)) + "}" for y in range(h)), to=(0, 0))
+        images.append(img)
+        return img
+
+    def box(fill, border=None, behind=back, radius=None, size=None, mark=(), thick=.9, width=None):
+        """圆角矩形，边缘与背后的颜色混合来抗锯齿；mark 为叠加的白色折线（0~1 坐标）。"""
+        rad = px(5) if radius is None else radius
+        n, rim = size or 2 * px(5) + 4, max(1, px(1))
+        f, b, k = rgb(fill), rgb(border or fill), rgb(behind)
+        pts = [(x * n, y * n) for x, y in mark]
+
+        def color(x, y):
+            qx, qy = abs(x - n / 2) - (n / 2 - rad), abs(y - n / 2) - (n / 2 - rad)
+            d = math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - rad
+            c = mix(mix(k, b, .5 - d), f, .5 - d - rim)
+            for p, q in zip(pts, pts[1:]):
+                c = mix(c, (255, 255, 255), .5 + thick * scale - segment(x, y, p, q))
+            return c
+        return paint(n, n, color, width)
+
+    def chevron(w, h, *pts):
+        pts = [(x * scale, y * scale) for x, y in pts]
+        return paint(round(w * scale), round(h * scale), lambda x, y: mix(rgb(card), rgb(muted), max(
+            .5 + .7 * scale - segment(x, y, p, q) for p, q in zip(pts, pts[1:]))))
+
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    pad_v = px(2 if compact else 4)
+    row_h = tkfont.nametofont("TkDefaultFont").metrics("linespace") + px(6 if compact else 12)
+    bold = ("Microsoft YaHei UI", 10, "bold")
+
+    def flat(name, color, **kw):
+        style.configure(name, background=color, bordercolor=color, lightcolor=color, darkcolor=color, **kw)
+
+    root.configure(bg=back)
+    style.configure(".", font="TkDefaultFont", background=back, foreground=text, troughcolor=card,
+                    selectbackground=accent, selectforeground="#ffffff", insertcolor=text)
+    style.map(".", foreground=[("disabled", "#a5adb6")])
+    style.configure("Section.TLabel", font=bold, padding=(0, px(3)))
+    style.configure("Hint.TLabel", foreground=muted)
+    flat("Card.TFrame", card, relief="solid", borderwidth=1)
+    style.configure("Card.TFrame", bordercolor=line)
+
+    # 按钮
+    def button(name, normal, over, down, off, focus=accent):
+        el = name + ".box"
+        style.element_create(el, "image", box(*normal), ("disabled", box(*off)), ("pressed", box(*down)),
+                             ("active", box(*over)), ("focus", box(normal[0], focus)),
+                             border=px(5) + 1, padding=px(3), sticky="nswe")
+        style.layout(name, [(el, {"sticky": "nswe", "children": [("Button.padding", {
+            "sticky": "nswe", "children": [("Button.label", {"sticky": "nswe"})]})]})])
+    button("TButton", (card, edge), (hover, "#c3ccd6"), (pressed, "#b8c2cd"), (back, line))
+    button("Primary.TButton", (accent,), ("#2b7fca",), ("#0c5a9e",), ("#a9c8e4",), "#0a3f70")
+    button("Danger.TButton", (card, edge), ("#fdecea", "#e3a29b"), ("#f9d6d2", danger), (back, line), danger)
+    style.configure("TButton", width=-4, padding=(px(8), pad_v - 1), anchor="center")
+    style.configure("Primary.TButton", foreground="#ffffff")
+    style.map("Primary.TButton", foreground=[("disabled", "#ffffff")])
+    style.configure("Danger.TButton", foreground=danger)
+
+    # 输入框、下拉框、数字框
+    style.element_create("Modern.field", "image", box(card, edge), ("disabled", box(back, line)),
+                         ("focus", box(card, accent)), border=px(5) + 1, padding=px(2), sticky="nswe")
+    down = chevron(16, 16, (4.5, 6.5), (8, 10), (11.5, 6.5))
+    style.element_create("Modern.Combo.downarrow", "image", down, sticky="")
+    style.element_create("Modern.Spin.uparrow", "image", chevron(16, 9, (5, 6.5), (8, 3.5), (11, 6.5)), sticky="")
+    style.element_create("Modern.Spin.downarrow", "image", chevron(16, 9, (5, 2.5), (8, 5.5), (11, 2.5)), sticky="")
+    arrows = {"TEntry": [], "TCombobox": [("Modern.Combo.downarrow", {"side": "right", "sticky": ""})],
+              "TSpinbox": [("null", {"side": "right", "sticky": "", "children": [
+                  ("Modern.Spin.uparrow", {"side": "top"}), ("Modern.Spin.downarrow", {"side": "bottom"})]})]}
+    for name, extra in arrows.items():
+        kind = name[1:]
+        style.layout(name, [("Modern.field", {"sticky": "nswe", "children": extra + [(kind + ".padding", {
+            "expand": "1", "sticky": "nswe", "children": [(kind + ".textarea", {"sticky": "nswe"})]})]})])
+        style.configure(name, padding=(px(5), pad_v))
+    style.map("TCombobox", selectbackground=[("readonly", card)],
+              selectforeground=[("readonly", "disabled", "#a5adb6"), ("readonly", text)])
+
+    # 复选框、单选框：图片右侧留透明作为与文字的间距
+    n = px(16)
+    tick, dot = ((.25, .52), (.43, .7), (.76, .33)), ((.5, .5), (.5, .5))
+    for name, mark, rad, thick in (("Checkbutton", tick, px(3), .9), ("Radiobutton", dot, n / 2, 2.6)):
+        def state(fill, border=None):
+            return box(fill, border, radius=rad, size=n, width=n + px(6), mark=mark if fill != card and fill != back
+                       else (), thick=thick)
+        el = f"Modern.{name}.indicator"
+        style.element_create(el, "image", state(card, "#9aa5b1"), ("disabled", "selected", state("#a9c8e4")),
+                             ("disabled", state(back, line)), ("selected", "active", state("#2b7fca")),
+                             ("selected", state(accent)), ("active", state(card, accent)),
+                             ("focus", state(card, accent)), sticky="")
+        style.layout("T" + name, [(name + ".padding", {"sticky": "nswe", "children": [
+            (el, {"side": "left", "sticky": ""}), (name + ".label", {"side": "left", "sticky": "nswe"})]})])
+        style.configure("T" + name, padding=px(3))
+        style.map("T" + name, background=[])
+
+    # 列表与目录树。Treeview 用 user1 表示已展开、user2 表示没有子项
+    flat("Treeview", card, fieldbackground=card, borderwidth=0, rowheight=row_h, font="TkDefaultFont")
+    style.map("Treeview", background=[("selected", selected)], foreground=[("selected", text)],
+              bordercolor=[], lightcolor=[])
+    flat("Treeview.Heading", card, font="TkDefaultFont", foreground=muted, relief="flat",
+         padding=(px(2), pad_v + px(2)))
+    style.map("Treeview.Heading", background=[("active", hover)], relief=[])
+    blank = tk.PhotoImage(master=root, width=round(16 * scale), height=round(16 * scale))
+    images.append(blank)
+    closed = tk.PhotoImage(master=root, width=blank.width(), height=blank.height())
+    opened = tk.PhotoImage(master=root, width=blank.width(), height=blank.height())
+    for img, pts in ((closed, ((6, 4), (10, 8), (6, 12))), (opened, ((4, 6), (8, 10), (12, 6)))):
+        pts = [(x * scale, y * scale) for x, y in pts]
+        for y in range(img.height()):          # 只画线条附近的像素，其余透明，选中行上也能用
+            for x in range(img.width()):
+                v = min(1.0, .5 + .7 * scale - min(segment(x + .5, y + .5, p, q) for p, q in zip(pts, pts[1:])))
+                if v > .05:
+                    img.put("#%02x%02x%02x" % tuple(round(c) for c in mix(rgb(card), rgb(muted), v)), (x, y))
+        images.append(img)
+    style.element_create("Modern.Tree.indicator", "image", closed, ("user2", blank), ("user1", opened))
+    style.layout("Treeview.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [
+        ("Modern.Tree.indicator", {"side": "left", "sticky": ""}), ("Treeitem.image", {"side": "left", "sticky": ""}),
+        ("Treeitem.text", {"side": "left", "sticky": ""})]})])
+    style.configure("Treeview", indent=px(18))
+
+    # 滚动条：无箭头，圆头滑块
+    n = px(10)
+    thumb = [box(c, card, card, radius=px(4), size=n) for c in ("#c3cad2", "#98a3af")]
+    for way, along in (("Vertical", "ns"), ("Horizontal", "we")):
+        el = f"Modern.{way}.thumb"
+        style.element_create(el, "image", thumb[0], ("pressed", thumb[1]), ("active", thumb[1]),
+                             border=n // 2 - 1, sticky="nswe")
+        style.layout(f"{way}.TScrollbar", [(f"{way}.Scrollbar.trough", {"sticky": along, "children": [
+            (el, {"expand": "1", "sticky": "nswe"})]})])
+    flat("TScrollbar", card, troughcolor=card)
+
+    # 分组框、标签页、进度条、分隔条
+    flat("TLabelframe", back, padding=px(5 if compact else 10))
+    style.configure("TLabelframe", bordercolor=line)
+    style.configure("TLabelframe.Label", font=bold)
+
+    def tab(rule):
+        size, thick = 12, max(2, px(2))
+        return paint(size, size, lambda x, y: rgb(rule if y > size - thick else back))
+    style.element_create("Modern.tab", "image", tab(line), ("selected", tab(accent)), ("active", tab("#9aa5b1")),
+                         border=4, sticky="nswe")
+    style.layout("TNotebook.Tab", [("Modern.tab", {"sticky": "nswe", "children": [("Notebook.padding", {
+        "sticky": "nswe", "children": [("Notebook.label", {"sticky": ""})]})]})])
+    flat("TNotebook", back, borderwidth=0, tabmargins=0)
+    style.configure("TNotebook.Tab", font=bold, foreground=muted, padding=(px(14), px(6)))
+    style.map("TNotebook.Tab", foreground=[("selected", accent)], background=[], lightcolor=[], bordercolor=[],
+              padding=[], expand=[])
+    n = px(6)
+    for part, color, behind in (("trough", "#dde3ea", back), ("pbar", accent, "#dde3ea")):
+        style.element_create("Modern.Progress." + part, "image", box(color, color, behind, radius=n / 2, size=n),
+                             border=n // 2 - 1, padding=0, sticky="we")
+    style.layout("Horizontal.TProgressbar", [("Modern.Progress.trough", {"sticky": "we", "children": [
+        ("Modern.Progress.pbar", {"side": "left", "sticky": ""})]})])
+    style.configure("TPanedwindow", background=back)
+    style.configure("Sash", sashthickness=px(10), gripcount=0, background=back, bordercolor=back, lightcolor=back)
+
+    # 非 ttk 控件；Card 内的文本框由外层卡片提供边框
+    for key, value in (
+            ("*Toplevel.background", back), ("*Frame.background", back), ("*Label.background", back),
+            ("*Text.borderWidth", 0), ("*Text.padX", px(10)), ("*Text.padY", px(7)),
+            ("*Listbox.borderWidth", 0), ("*Listbox.background", card), ("*Listbox.foreground", text),
+            ("*Listbox.selectBackground", selected), ("*Listbox.selectForeground", text),
+            *((f"*{w}.{k}", v) for w in ("Text", "Listbox") for k, v in (
+                ("highlightThickness", 1), ("highlightBackground", line), ("highlightColor", accent))),
+            ("*Card.Text.highlightThickness", 0), ("*Card.Listbox.highlightThickness", 0),
+            ("*TCombobox*Listbox.highlightThickness", 0)):
+        root.option_add(key, value)
+
+
+def card_frame(parent, **kw):
+    """带细边框的白色容器，用来放列表或文本框及其滚动条。"""
+    from tkinter import ttk
+    return ttk.Frame(parent, class_="Card", style="Card.TFrame", padding=1, **kw)
+# ---- 界面样式结束 ----
+
+
 def auto_scroll(sb, widget, **pack_opts):
     """纵向滚动条只在内容超出时显示；返回给 widget 的 yscrollcommand。"""
     if "after" not in pack_opts:
@@ -2204,7 +2411,7 @@ class App:
 
     # ---- 界面构建 ----
     def _setup_style(self):
-        # 保持单文件可移植，主题只使用 Tk 内置资源。
+        # 保持单文件可移植，样式由本文件内的 apply_theme 提供。
         root = self.root
         px = self.px
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
@@ -2218,34 +2425,7 @@ class App:
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
             tkfont.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
         tkfont.nametofont("TkFixedFont").configure(family="Consolas", size=10)
-        # 统一尺寸：按钮与输入框同高，列表行高跟随字体行距
-        pad_v = px(2 if compact else 4)
-        row_h = tkfont.nametofont("TkDefaultFont").metrics("linespace") + px(6 if compact else 10)
-        bold = ("Microsoft YaHei UI", 10, "bold")
-        style = ttk.Style(root)
-        style.theme_use("clam")
-        bg = style.lookup(".", "background")
-        root.configure(bg=bg)
-        root.option_add("*Toplevel.background", bg)
-        style.configure(".", font="TkDefaultFont")
-        style.configure("TButton", width=-4, padding=(px(10), pad_v))
-        style.configure("Primary.TButton", font=bold)
-        for name in ("TEntry", "TCombobox", "TSpinbox"):
-            style.configure(name, padding=(px(6), pad_v + 1))
-        style.configure("TLabelframe", padding=px(5 if compact else 10))
-        style.configure("TLabelframe.Label", font=bold)
-        style.configure("Section.TLabel", font=bold, padding=(0, px(3)))
-        for name in ("TCheckbutton", "TRadiobutton"):
-            style.configure(name, indicatorsize=px(15), indicatormargin=(0, 0, px(6), 0))
-        style.configure("Treeview", rowheight=row_h, font="TkDefaultFont")
-        style.configure("Treeview.Heading", font=bold,
-                        padding=(px(6), pad_v + px(1)))
-        style.configure("Horizontal.TProgressbar", thickness=px(9))
-        style.configure("Sash", sashthickness=px(8), gripcount=0)
-        style.configure("TScrollbar", arrowsize=px(13))
-        root.option_add("*Text.borderWidth", 0)
-        root.option_add("*Text.padX", px(10))
-        root.option_add("*Text.padY", px(7))
+        apply_theme(root, self.scale, compact)
 
     def _build(self):
         root = self.root
@@ -2315,7 +2495,7 @@ class App:
         for i, b in enumerate((self.btn_browse, self.btn_server, self.btn_del_dir)):
             b.grid(row=0, column=i, sticky="we", padx=(0 if i == 0 else 2, 0))
             lb.columnconfigure(i, weight=1, uniform="dirbtn")
-        lf = ttk.Frame(left)
+        lf = card_frame(left)
         lf.pack(fill="both", expand=True)
         self.dir_tree = ttk.Treeview(lf, columns=("where",), show="tree", selectmode="browse")
         self.dir_tree.column("#0", width=self.px(170), minwidth=self.px(60), stretch=True)
@@ -2347,7 +2527,7 @@ class App:
         paned = ttk.PanedWindow(right, orient="vertical")
         paned.pack(fill="both", expand=True)
 
-        tf = ttk.Frame(paned)
+        tf = card_frame(paned)
         cols = ("check", "name", "branch", "sync", "action", "status", "message", "time")
         self.tree = ttk.Treeview(tf, columns=cols, height=6, show="headings", selectmode="extended")
         heads = {"check": "☑", "name": "项目", "branch": "分支", "sync": "本地/远端",
@@ -2380,8 +2560,10 @@ class App:
 
         df = ttk.Frame(paned)
         ttk.Label(df, text="执行详情", style="Section.TLabel").pack(anchor="w")
-        self.detail = tk.Text(df, height=6, wrap="char", spacing3=self.px(3), font="TkFixedFont", undo=False)
-        dsb = ttk.Scrollbar(df, orient="vertical", command=self.detail.yview)
+        dc = card_frame(df)
+        dc.pack(fill="both", expand=True)
+        self.detail = tk.Text(dc, height=6, wrap="char", spacing3=self.px(3), font="TkFixedFont", undo=False)
+        dsb = ttk.Scrollbar(dc, orient="vertical", command=self.detail.yview)
         self.detail.configure(yscrollcommand=auto_scroll(dsb, self.detail, side="right", fill="y"))
         self.detail.pack(side="left", fill="both", expand=True)
         self.detail.bind("<Key>", self._detail_key)
@@ -3532,7 +3714,7 @@ class ServerDialog:
                   justify="left").grid(row=len(rows) + 1, column=0, columnspan=2, sticky="w", pady=(6, 0))
         btns = ttk.Frame(frm)
         btns.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="e", pady=(10, 0))
-        ttk.Button(btns, text="连接", command=self.ok).pack(side="left", padx=6)
+        ttk.Button(btns, text="连接", style="Primary.TButton", command=self.ok).pack(side="left", padx=6)
         ttk.Button(btns, text="取消", command=self.cancel).pack(side="left")
         top.bind("<Return>", lambda e: self.ok())
         top.bind("<Escape>", lambda e: self.cancel())
@@ -3592,7 +3774,7 @@ class CloneDialog:
                   justify="left").grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
         btns = ttk.Frame(frm)
         btns.grid(row=5, column=0, columnspan=2, sticky="e", pady=(10, 0))
-        ttk.Button(btns, text="克隆", command=self.ok).pack(side="left", padx=6)
+        ttk.Button(btns, text="克隆", style="Primary.TButton", command=self.ok).pack(side="left", padx=6)
         ttk.Button(btns, text="取消", command=self.cancel).pack(side="left")
 
         self.name_edited = False
@@ -3674,7 +3856,7 @@ class CommitDialog:
         ttk.Button(hdr, text="全不选", command=lambda: self._set_all(False)).pack(side="right")
         ttk.Button(hdr, text="全选", command=lambda: self._set_all(True)).pack(side="right", padx=4)
 
-        lf = ttk.Frame(frm)
+        lf = card_frame(frm)
         lf.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(lf, columns=("check", "kind", "path"), show="headings",
                                  selectmode="extended")
