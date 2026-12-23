@@ -2348,6 +2348,9 @@ class App:
         key, move, items = self.clip
         src, dst, rdir = self.server(key), self.server(), self.path
         if move:
+            if not self._confirm("移动", f"{src.host.label}\n{self._path_list(items)}\n\n"
+                                         f"移动到：\n{dst.host.label}\n{show(rdir)}"):
+                return                     # 剪贴板保留，可换个目录再粘贴
             self.clip = None
         title = f"{'移动' if move else '复制'} {self._title([p for p, _d in items])}"
         if src is dst:
@@ -2363,6 +2366,14 @@ class App:
     def _title(paths):
         name = show(posixpath.basename(paths[0].replace("\\", "/").rstrip("/")))
         return name if len(paths) == 1 else f"{name} 等 {len(paths)} 项"
+
+    @staticmethod
+    def _path_list(items):
+        return "\n".join(show(p) for p, _d in items[:10]) + (f"\n… 共 {len(items)} 项" if len(items) > 10 else "")
+
+    def _confirm(self, title, text):
+        """删除、移动前的确认，默认选「否」。"""
+        return messagebox.askyesno(title, text, icon="warning", default="no", parent=self.root)
 
     def _ask_overwrite(self, names):
         """返回 True 覆盖 / False 跳过 / None 取消；没有重名时直接返回 False。"""
@@ -2491,9 +2502,7 @@ class App:
         except RfError as e:
             self.error("删除", e)
             return
-        text = "\n".join(show(p) for p, _d in items[:10]) + (f"\n… 共 {len(items)} 项" if len(items) > 10 else "")
-        if not messagebox.askyesno("永久删除", f"{self.host.label}\n\n{text}\n\n永久删除？", icon="warning",
-                                   default="no", parent=self.root):
+        if not self._confirm("永久删除", f"{self.host.label}\n\n{self._path_list(items)}\n\n永久删除？"):
             return
         srv = self.server()
         self._add_task(f"删除 {self._title([p for p, _d in items])}", {srv.host.key},
