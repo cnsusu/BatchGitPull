@@ -147,7 +147,7 @@ def load_hosts(path=None):
 
 
 def load_config(path=None):
-    cfg = {"width": 1360, "height": 860, "show_hidden": True, "local_dir": "", "last_paths": {}}
+    cfg = {"width": 1360, "height": 860, "tree_width": 360, "show_hidden": True, "local_dir": "", "last_paths": {}}
     try:
         with open(path or config_path(), encoding="utf-8") as f:
             data = json.load(f)
@@ -158,6 +158,7 @@ def load_config(path=None):
         pass
     cfg["last_paths"] = {k: v for k, v in cfg["last_paths"].items() if isinstance(v, str) and v.startswith("/")}
     cfg["width"], cfg["height"] = max(600, cfg["width"]), max(400, cfg["height"])
+    cfg["tree_width"] = min(max(160, cfg["tree_width"]), 1200)
     return cfg
 
 
@@ -1577,6 +1578,8 @@ class App:
         style.configure("TCheckbutton", indicatorsize=px(15), indicatormargin=(0, 0, px(6), 0))
         style.configure("Treeview", rowheight=row_h, font="TkDefaultFont")
         style.configure("Treeview.Heading", font=bold, padding=(px(6), pad_v + px(1)))
+        style.map("Treeview", background=[("selected", "#cce4f7")], foreground=[("selected", "#1a1a1a")])
+        style.configure("Nav.Treeview", indent=px(18), bordercolor="#c8c8c8", lightcolor="#ffffff")
         style.configure("Sash", sashthickness=px(8), gripcount=0)
         style.configure("TScrollbar", arrowsize=px(13))
         root.option_add("*Text.borderWidth", 0)
@@ -1595,6 +1598,18 @@ class App:
         self.icon_dir = draw((("#d9a02b", 1, 2, 7, 5), ("#d9a02b", 1, 4, 15, 14), ("#f7cf66", 2, 6, 14, 13)))
         self.icon_file = draw((("#7d8590", 3, 1, 13, 15), ("#ffffff", 4, 2, 12, 14), ("#aeb6bf", 6, 5, 10, 6),
                                ("#aeb6bf", 6, 8, 10, 9), ("#aeb6bf", 6, 11, 10, 12)))
+        self.icon_server = draw((("#4a6785", 1, 2, 15, 7), ("#4a6785", 1, 9, 15, 14), ("#8fd694", 3, 4, 5, 5),
+                                 ("#8fd694", 3, 11, 5, 12), ("#c3d0dd", 8, 4, 13, 5), ("#c3d0dd", 8, 11, 13, 12)))
+        # 目录树的展开箭头。Treeview 用 user1 表示已展开、user2 表示没有子项
+        right = [("#5f6b76", 5 + min(i, 8 - i), 4 + i, 7 + min(i, 8 - i), 5 + i) for i in range(9)]
+        down = [("#5f6b76", 3 + i, 6 + min(i, 8 - i), 4 + i, 8 + min(i, 8 - i)) for i in range(9)]
+        self.arrows = draw(right), draw(down), draw(())
+        style = ttk.Style(self.root)
+        style.element_create("Nav.indicator", "image", self.arrows[0], ("user2", self.arrows[2]),
+                             ("user1", self.arrows[1]))
+        style.layout("Nav.Treeview.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [
+            ("Nav.indicator", {"side": "left", "sticky": ""}), ("Treeitem.image", {"side": "left", "sticky": ""}),
+            ("Treeitem.text", {"side": "left", "sticky": ""})]})])
 
     def _tree(self, parent, **kw):
         t = ttk.Treeview(parent, **kw)
@@ -1641,20 +1656,22 @@ class App:
 
         self.v_status = tk.StringVar()
         ttk.Label(root, textvariable=self.v_status, padding=(pad, 2, pad, gap)).pack(side="bottom", fill="x")
-        outer = ttk.PanedWindow(root, orient="vertical")
-        outer.pack(fill="both", expand=True, padx=pad, pady=gap)
-        main = ttk.PanedWindow(outer, orient="horizontal")
-        outer.add(main, weight=4)
+        # 左侧目录树占满高度，右侧上为文件列表、下为任务
+        main = self.panes = ttk.PanedWindow(root, orient="horizontal")
+        main.pack(fill="both", expand=True, padx=pad, pady=gap)
 
-        lf = ttk.Frame(main)
-        self.dirs = self._tree(lf, show="tree", selectmode="browse", height=8)
-        self.dirs.column("#0", width=self.px(270))
+        lf = ttk.Frame(main, width=round(self.cfg["tree_width"] * self.scale))
+        lf.pack_propagate(False)           # 宽度由配置决定，不随滚动条显隐变化
+        self.dirs = self._tree(lf, show="tree", selectmode="browse", height=8, style="Nav.Treeview")
+        self.dirs.tag_configure("server", font=("Microsoft YaHei UI", 10, "bold"))
         self.dirs.bind("<<TreeviewOpen>>", self._on_dir_open)
         self.dirs.bind("<ButtonRelease-1>", self._on_dir_click)
         self.dirs.bind("<Return>", lambda _e: self._go_node(self.dirs.focus()))
         main.add(lf, weight=0)
+        outer = ttk.PanedWindow(main, orient="vertical")
+        main.add(outer, weight=1)
 
-        rf = ttk.Frame(main)
+        rf = ttk.Frame(outer)
         self.list = self._tree(rf, columns=[c[0] for c in self.COLS[1:]], selectmode="extended", height=8)
         for key, title, width in self.COLS:
             anchor = "e" if key == "size" else "w"
@@ -1671,7 +1688,7 @@ class App:
                         ("<Control-c>", lambda _e: self.copy_sel()), ("<Control-x>", lambda _e: self.cut_sel()),
                         ("<Control-v>", lambda _e: self.paste_here()), ("<Control-a>", self._select_all)):
             self.list.bind(seq, fn)
-        main.add(rf, weight=1)
+        outer.add(rf, weight=1)
         self.drop = self.target = self.drag = None
         if os.name == "nt":
             try:
@@ -1703,7 +1720,7 @@ class App:
         self.task_list.tag_configure("run", foreground="#0969da")
         self.task_list.bind("<Double-1>", self._show_task)
         self.task_detail = {}
-        outer.add(tf, weight=1)
+        outer.add(tf, weight=0)
 
         m = self.menu = tk.Menu(root, tearoff=0)
         self.menu_needs = []
@@ -1807,7 +1824,8 @@ class App:
             self.status("没有已保存的服务器")
 
     def _add_node(self, parent, key, path, text):
-        iid = self.dirs.insert(parent, "end", text=text)
+        iid = self.dirs.insert(parent, "end", text=" " + text, tags=() if parent else ("server",),
+                               image=self.icon_dir if parent else self.icon_server)
         self.dirs.insert(iid, "end")       # 占位子项，让节点可展开
         self.nodes[iid], self.node_of[(key, path)] = (key, path), iid
         return iid
@@ -1903,6 +1921,10 @@ class App:
     def _on_dir_click(self, e):
         if "indicator" not in self.dirs.identify_element(e.x, e.y):
             self._go_node(self.dirs.identify_row(e.y))
+        elif self.host:                    # 点箭头只展开或收起，高亮仍留在当前目录
+            iid = self.node_of.get((self.host.key, self.path))
+            if iid:
+                self.dirs.selection_set(iid)
 
     def _go_node(self, iid):
         if iid not in self.nodes:
@@ -2456,6 +2478,7 @@ class App:
             return
         for job in self.jobs.values():
             job.token.set()
+        self.cfg["tree_width"] = round(self.panes.sashpos(0) / self.scale)
         self.root.withdraw()
         self._shutdown(time.monotonic() + 5)
 
