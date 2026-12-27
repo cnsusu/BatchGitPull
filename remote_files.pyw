@@ -43,6 +43,9 @@ APP_NAME = "RemoteFiles"
 APP_TITLE = "服务器文件管理"
 KM_APP_NAME = "SshKeyManage"
 KEY_NAME = "id_ed25519_sshkm"
+LEGACY_KEY_NAME = "id_rsa_sshkm"   # 仅用于勾选「兼容旧服务器」的记录：OpenSSH 6.5 以下不支持 ed25519
+# 只对这些服务器放开 ssh-rsa（SHA-1），不放开 ssh-dss；用旧选项名 KeyTypes，新旧 OpenSSH 都认
+LEGACY_OPTS = (("HostKeyAlgorithms", "+ssh-rsa"), ("PubkeyAcceptedKeyTypes", "+ssh-rsa"))
 CONNECT_TIMEOUT = 30
 CHUNK = 32768                  # 单个 SFTP 读写请求的字节数（各服务器都支持的上限）
 WINDOW = 64                    # 同时在途的请求数，决定高延迟链路上的吞吐
@@ -89,8 +92,12 @@ class SftpError(RfError):
 # 本机路径、服务器记录、配置
 # ---------------------------------------------------------------------------
 
-def key_path():
-    return os.path.join(os.path.expanduser("~"), ".ssh", KEY_NAME)
+def key_path(legacy=False):
+    return os.path.join(os.path.expanduser("~"), ".ssh", LEGACY_KEY_NAME if legacy else KEY_NAME)
+
+
+def legacy_args(legacy):
+    return [x for k, v in LEGACY_OPTS for x in ("-o", f"{k}={v}")] if legacy else []
 
 
 def _appdata(*parts):
@@ -117,9 +124,10 @@ def find_ssh():
 
 
 class Host:
-    def __init__(self, ip, port, user, alias="", remark=""):
+    def __init__(self, ip, port, user, alias="", remark="", legacy=False):
         self.ip, self.port, self.user, self.alias = ip, port, user, alias or ip
         self.key = f"{user}@{ip}:{port}"
+        self.legacy = legacy
         self.name = remark or self.alias    # 界面显示名：优先用备注
 
     @property
@@ -145,7 +153,7 @@ def load_hosts(path=None):
         except (AttributeError, TypeError, ValueError):
             continue
         if RE_HOST.match(ip) and RE_USER.match(user) and 1 <= port <= 65535:
-            hosts.append(Host(ip, port, user, alias, remark))
+            hosts.append(Host(ip, port, user, alias, remark, h.get("legacy") is True))
     return sorted(hosts, key=lambda x: (x.alias.lower(), x.port))
 
 
@@ -180,7 +188,7 @@ def save_config(cfg, path=None):
 
 def ssh_args(host):
     """只用专用密钥登录；BatchMode 保证不会等待任何输入。"""
-    return [find_ssh(), "-T", "-p", str(host.port), "-i", key_path(),
+    return [find_ssh(), "-T", "-p", str(host.port), "-i", key_path(host.legacy), *legacy_args(host.legacy),
             "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR",
             "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]
@@ -200,6 +208,7 @@ SSH_ERRORS = [
     (("UNPROTECTED PRIVATE KEY FILE", "bad permissions", "Bad owner or permissions"),
      "本机 ~/.ssh 下的文件权限过宽，ssh 拒绝使用，请在「SSH 免密登录管理」中检测该服务器以自动修复"),
     (("Permission denied",), "密钥登录被拒绝，请先在「SSH 免密登录管理」中配置免密"),
+    (("no matching host key type",), "服务器 SSH 版本过旧，新版 OpenSSH 默认拒绝其主机密钥。请在「SSH 免密登录管理」里为它勾选「兼容旧服务器」并配置免密后重试"),
     (("Connection refused",), "连接被拒绝：端口不对，或服务器 sshd 没有运行"),
     (("timed out",), "连接超时：IP/端口不通，或被安全组/防火墙拦截"),
     (("Could not resolve hostname",), "无法解析主机名"),
@@ -2864,13 +2873,15 @@ def selftest():
         with open(hp, "w", encoding="utf-8") as f:
             json.dump({"hosts": {
                 "10.0.0.1:22": {"ip": "10.0.0.1", "port": 22, "user": "root", "alias": "web",
-                                "remark": "澳大利亚(我的)"},
+                                "remark": "澳大利亚(我的)", "legacy": True},
                 "10.0.0.2": {"port": "2222", "user": "admin"},
                 "a": {"ip": "-oProxyCommand=x", "port": 22, "user": "root"},
                 "b": {"ip": "1.1.1.1", "port": 22, "user": "-x"}, "c": None}}, f)
         hs = load_hosts(hp)
         check("读取服务器记录，跳过非法条目", [h.key for h in hs] == ["admin@10.0.0.2:2222", "root@10.0.0.1:22"])
         check("备注优先显示", [h.label for h in hs] == ["admin@10.0.0.2:2222", "澳大利亚(我的)（root@10.0.0.1:22）"])
+        check("旧服务器才放开 ssh-rsa", [h.legacy for h in hs] == [False, True]
+              and legacy_args(False) == [] and "HostKeyAlgorithms=+ssh-rsa" in legacy_args(True))
         check("无记录文件", load_hosts(hp + ".none") == [])
         cp = os.path.join(tmp, "cfg", "config.json")
         cfg = load_config(cp)

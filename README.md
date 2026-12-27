@@ -127,6 +127,8 @@ python batch_git_pull.pyw --selftest
 
 别名用于 `ssh 别名`，只能包含字母、数字、点、下划线、横线；「备注」可用中文，只用于显示，不写入 ssh config，填写后服务器文件管理里优先显示备注。只改别名或备注时点「仅保存」，不用重新部署。
 
+连接报 `no matching host key type found. Their offer: ssh-rsa` 时，说明服务器的 OpenSSH 太旧：勾选「兼容旧服务器」，填密码后点「保存并配置免密」。勾选后只对这条记录允许 `ssh-rsa`（SHA-1，安全性较弱，能升级服务器时优先升级），并改用单独的 RSA 密钥 `~/.ssh/id_rsa_sshkm`；BatchGitPull 和服务器文件管理会自动沿用。修改该选项后需要重新部署。
+
 BatchGitPull 的「服务器…」已内置同样的免密配置流程，只管理服务器上的仓库时，可以不用单独运行这个工具。
 
 ## 附带工具：服务器文件管理（remote_files.pyw）

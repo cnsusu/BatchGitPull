@@ -34,6 +34,9 @@ from concurrent.futures import ThreadPoolExecutor
 APP_NAME = "SshKeyManage"
 ASKPASS_ENV = "SSHKM_ASKPASS_PW"
 KEY_NAME = "id_ed25519_sshkm"
+LEGACY_KEY_NAME = "id_rsa_sshkm"   # 仅用于勾选「兼容旧服务器」的记录：OpenSSH 6.5 以下不支持 ed25519
+# 只对这些服务器放开 ssh-rsa（SHA-1），不放开 ssh-dss；用旧选项名 KeyTypes，新旧 OpenSSH 都认
+LEGACY_OPTS = (("HostKeyAlgorithms", "+ssh-rsa"), ("PubkeyAcceptedKeyTypes", "+ssh-rsa"))
 MARK_BEGIN = "# >>> SshKeyManage BEGIN (managed by ssh_key_manage.pyw, do not edit) >>>"
 MARK_END = "# <<< SshKeyManage END <<<"
 SSH_TIMEOUT = 40
@@ -50,7 +53,7 @@ CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
 RE_HOST = re.compile(r"^[A-Za-z0-9.:\-]{1,253}$")
 RE_USER = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,31}\$?$")
 RE_ALIAS = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
-RE_PUBKEY = re.compile(r"^(ssh-ed25519) ([A-Za-z0-9+/=]+)( [A-Za-z0-9_.@:\-]*)?$")
+RE_PUBKEY = re.compile(r"^(ssh-ed25519|ssh-rsa) ([A-Za-z0-9+/=]+)( [A-Za-z0-9_.@:\-]*)?$")
 
 
 def askpass_main(argv):
@@ -94,8 +97,12 @@ def ssh_dir():
     return os.path.join(os.path.expanduser("~"), ".ssh")
 
 
-def key_path():
-    return os.path.join(ssh_dir(), KEY_NAME)
+def key_path(legacy=False):
+    return os.path.join(ssh_dir(), LEGACY_KEY_NAME if legacy else KEY_NAME)
+
+
+def legacy_args(legacy):
+    return [x for k, v in LEGACY_OPTS for x in ("-o", f"{k}={v}")] if legacy else []
 
 
 def ssh_config_path():
@@ -264,14 +271,14 @@ def key_comment():
     return re.sub(r"[^A-Za-z0-9_.@\-]", "_", raw)
 
 
-def ensure_key(log=lambda s: None):
+def ensure_key(log=lambda s: None, legacy=False):
     """确保专用密钥存在，返回公钥行。"""
-    priv = key_path()
+    priv = key_path(legacy)
     pub = priv + ".pub"
     keygen = find_tool("ssh-keygen")
     if not os.path.exists(priv):
         os.makedirs(ssh_dir(), exist_ok=True)
-        rc, out = run([keygen, "-q", "-t", "ed25519", "-N", "", "-C", key_comment(), "-f", priv], timeout=30)
+        rc, out = run([keygen, "-q", *(("-t", "rsa", "-b", "3072") if legacy else ("-t", "ed25519")), "-N", "", "-C", key_comment(), "-f", priv], timeout=30)
         if rc != 0 or not os.path.exists(priv):
             raise KmError(f"生成密钥失败：{out.strip()}")
         log(f"已生成本机密钥：{priv}")
@@ -334,6 +341,7 @@ echo SSHKM_REMOVED
 ERROR_RULES = [
     (("REMOTE HOST IDENTIFICATION HAS CHANGED", "Host key verification failed"),
      "服务器主机指纹与本机记录不一致（服务器重装过，或存在中间人）。确认是自己的服务器后，点「清除旧指纹」再重试"),
+    (("no matching host key type",), "服务器 SSH 版本过旧，新版 OpenSSH 默认拒绝其主机密钥。请勾选「兼容旧服务器」后重试"),
     (("Connection refused",), "连接被拒绝：端口不对，或服务器 sshd 没有运行"),
     (("timed out", "Operation timed out", "超过"), "连接超时：IP/端口不通，或被安全组/防火墙拦截"),
     (("Could not resolve hostname",), "无法解析主机名"),
@@ -373,7 +381,8 @@ def ssh_common(h):
     return ["-T", "-p", str(h["port"]),
             "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]
+            "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
+            *legacy_args(h.get("legacy"))]
 
 
 def ssh_password(h, script, password):
@@ -406,7 +415,7 @@ def ssh_key(h, script=None, via_alias=False):
         args = [ssh, *batch, h["alias"]]
     else:
         args = [ssh, *ssh_common(h), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-                "-i", key_path(), f"{h['user']}@{h['ip']}"]
+                "-i", key_path(h.get("legacy")), f"{h['user']}@{h['ip']}"]
     if script is None:
         return run_ssh(args + ["echo SSHKM_OK"])
     return run_ssh(args + ["sh -s"], input_bytes=script.encode("utf-8"))
@@ -439,8 +448,9 @@ def render_block(hosts):
                   f"    HostName {h['ip']}",
                   f"    Port {h['port']}",
                   f"    User {h['user']}",
-                  f"    IdentityFile ~/.ssh/{KEY_NAME}",
+                  f"    IdentityFile ~/.ssh/{LEGACY_KEY_NAME if h.get('legacy') else KEY_NAME}",
                   "    IdentitiesOnly yes",
+                  *(f"    {k} {v}" for k, v in LEGACY_OPTS if h.get("legacy")),
                   "    ServerAliveInterval 30",
                   "    ServerAliveCountMax 3",
                   ""]
@@ -555,6 +565,7 @@ class Store:
                 self.hosts[host_key(v[0], v[1])] = {
                     "ip": v[0], "port": v[1], "user": v[2], "alias": v[3],
                     "remark": clean_remark(h.get("remark")),
+                    "legacy": h.get("legacy") is True,
                     "deployed": bool(h.get("deployed")),
                     "status": h.get("status") if h.get("status") in (ST_NONE, ST_OK, ST_FAIL) else ST_NONE,
                     "message": str(h.get("message", ""))[:300],
@@ -588,8 +599,9 @@ class Store:
         with self.lock:
             return [host_key(h["ip"], h["port"]) for h in self.all()]
 
-    def upsert(self, ip, port, user, alias, remark=None):
-        """按 IP + 端口新增或更新；改端口即新增一条记录，原端口的记录保留。别名留空自动生成；remark=None 保留原备注。"""
+    def upsert(self, ip, port, user, alias, remark=None, legacy=None):
+        """按 IP + 端口新增或更新；改端口即新增一条记录，原端口的记录保留。别名留空自动生成；
+        remark / legacy 为 None 时保留原值。"""
         ip, port, user, _ = validate(ip, port, user, alias)
         key = host_key(ip, port)
         alias = (alias or "").strip()
@@ -604,14 +616,16 @@ class Store:
             for other in others:
                 if alias_taken(alias, ip, [other]):
                     raise KmError(f"别名「{alias}」已被 {other['ip']}:{other['port']} 使用")
-            changed = h is not None and h["user"] != user
+            old_legacy = bool(h and h.get("legacy"))
+            legacy = old_legacy if legacy is None else bool(legacy)
+            changed = h is not None and (h["user"] != user or old_legacy != legacy)
             if h is None:
                 h = {"ip": ip, "port": port, "deployed": False, "status": ST_NONE, "message": "", "checked_at": 0}
                 self.hosts[key] = h
-            h.update(user=user, alias=alias,
+            h.update(user=user, alias=alias, legacy=legacy,
                      remark=h.get("remark", "") if remark is None else clean_remark(remark))
-            if changed:   # 换了账号，之前的部署结论不再可信
-                h.update(deployed=False, status=ST_NONE, message="账号已修改，需重新部署")
+            if changed:   # 换了账号或密钥类型，之前的部署结论不再可信
+                h.update(deployed=False, status=ST_NONE, message="账号或兼容选项已修改，需重新部署")
             self.save()
             self.sync_config()
             return dict(h)
@@ -645,7 +659,7 @@ def _log_fixed(out, tag, log):
 def do_deploy(store, key, password, log):
     h = store.get(key)
     tag = f"[{key}]"
-    pub = ensure_key(log)
+    pub = ensure_key(log, h["legacy"])
     if password:
         log(f"{tag} 使用密码登录 {h['user']}@{h['ip']}:{h['port']}，写入公钥…")
         rc, out = ssh_password(h, add_key_script(pub), password)
@@ -689,7 +703,7 @@ def do_check(store, key):
 
 def do_remove(store, key, password, log):
     h = store.get(key)
-    pub = ensure_key(log)
+    pub = ensure_key(log, h["legacy"])
     if password:
         rc, out = ssh_password(h, remove_key_script(pub), password)
         mode = "password"
@@ -996,7 +1010,7 @@ class App:
         form.pack(fill="x", padx=pad, pady=(pad, 0))
         self.v_ip, self.v_port = tk.StringVar(), tk.StringVar(value="22")
         self.v_user, self.v_alias, self.v_pw = tk.StringVar(value="root"), tk.StringVar(), tk.StringVar()
-        self.v_remark = tk.StringVar()
+        self.v_remark, self.v_legacy = tk.StringVar(), tk.BooleanVar(value=False)
         fields = (("IP", self.v_ip, 18, {}), ("端口", self.v_port, 6, {}), ("用户", self.v_user, 12, {}),
                   ("别名(可空)", self.v_alias, 16, {}), ("备注(可空)", self.v_remark, 16, {}),
                   ("密码", self.v_pw, 18, {"show": "●"}))
@@ -1016,6 +1030,7 @@ class App:
         self.b_save = ttk.Button(btns, text="仅保存", command=self.save_only)
         self.b_save.pack(side="left", padx=(self.px(8), 0))
         ttk.Button(btns, text="清空表单", command=self.clear_form).pack(side="left", padx=(self.px(8), 0))
+        ttk.Checkbutton(btns, text="兼容旧服务器", variable=self.v_legacy).pack(side="left", padx=(self.px(16), 0))
 
         bar = ttk.Frame(self.root)
         bar.pack(fill="x", padx=pad, pady=(pad, 0))
@@ -1110,6 +1125,7 @@ class App:
                 auto = (h["ip"], default_alias(h["ip"], h["port"], [{"ip": h["ip"]}]))
                 self.v_alias.set("" if h["alias"] in auto else h["alias"])
                 self.v_remark.set(h["remark"])
+                self.v_legacy.set(h["legacy"])
 
     def clear_form(self):
         self.v_ip.set("")
@@ -1117,6 +1133,7 @@ class App:
         self.v_user.set("root")
         self.v_alias.set("")
         self.v_remark.set("")
+        self.v_legacy.set(False)
         self.v_pw.set("")
         self.tree.selection_remove(*self.tree.selection())
         self.e_ip.focus_set()
@@ -1147,7 +1164,7 @@ class App:
     def _save_form(self):
         try:
             h = self.store.upsert(self.v_ip.get(), self.v_port.get(), self.v_user.get(), self.v_alias.get(),
-                                  self.v_remark.get())
+                                  self.v_remark.get(), self.v_legacy.get())
         except KmError as e:
             messagebox.showerror("输入有误", str(e), parent=self.root)
             return None
@@ -1288,7 +1305,9 @@ class App:
                 self.log(f"[{ip}] {e}")
 
     def _ssh_target(self, h):
-        return h["alias"] if h["deployed"] else f"{h['user']}@{h['ip']} -p {h['port']}"
+        if h["deployed"]:
+            return h["alias"]
+        return " ".join([*legacy_args(h["legacy"]), "-p", str(h["port"]), f"{h['user']}@{h['ip']}"])
 
     def copy_cmd(self):
         ips = self.selected()
@@ -1310,7 +1329,8 @@ class App:
             return
         for ip in ips[:5]:
             h = self.store.get(ip)
-            args = [ssh, h["alias"]] if h["deployed"] else [ssh, "-p", str(h["port"]), f"{h['user']}@{h['ip']}"]
+            args = [ssh, h["alias"]] if h["deployed"] else [
+                ssh, *legacy_args(h["legacy"]), "-p", str(h["port"]), f"{h['user']}@{h['ip']}"]
             try:
                 subprocess.Popen(args, creationflags=CREATE_NEW_CONSOLE)
             except OSError as e:
@@ -1457,6 +1477,27 @@ def selftest():
         check("remark kept when omitted", st.upsert("10.0.0.1", 22, "ubuntu", "web1")["remark"] == "澳大利亚(我的)")
         check("remark not in ssh config", "澳大利亚" not in render_block([st.get("10.0.0.1:22")]))
         check("remark cleared", st.upsert("10.0.0.1", 22, "ubuntu", "web1", "")["remark"] == "")
+
+        # 4aa. 兼容旧服务器：单独的 RSA 密钥，只对勾选的服务器放开 ssh-rsa
+        rsa = ensure_key(legacy=True)
+        check("legacy rsa key", rsa.startswith("ssh-rsa ") and ensure_key().startswith("ssh-ed25519 "))
+        st.update("10.0.0.1:22", deployed=True, status=ST_OK)
+        check("legacy toggle resets", st.upsert("10.0.0.1", 22, "ubuntu", "web1", legacy=True)["deployed"] is False)
+        check("legacy reload and kept", Store(st.path).get("10.0.0.1:22")["legacy"]
+              and st.upsert("10.0.0.1", 22, "ubuntu", "web1")["legacy"])
+        lh = st.get("10.0.0.1:22")
+        check("legacy args", "HostKeyAlgorithms=+ssh-rsa" in ssh_common(lh)
+              and not any("ssh-rsa" in a for a in ssh_common(hosts[0])))
+        lcfg = os.path.join(tmp, "legacy_config")
+        with open(lcfg, "w", encoding="utf-8") as f:
+            f.write(render_block([lh, hosts[1]]))
+        rc, out = run([ssh, "-G", "-F", lcfg, "web1"], timeout=15)
+        check("legacy config", rc == 0 and LEGACY_KEY_NAME in out and any(
+            l.startswith("hostkeyalgorithms ") and "ssh-rsa" in l.split(" ", 1)[1].split(",") for l in out.splitlines()))
+        rc, out = run([ssh, "-G", "-F", lcfg, "10.0.0.2"], timeout=15)
+        check("legacy not leaked", rc == 0 and LEGACY_KEY_NAME not in out and KEY_NAME in out)
+        check("legacy error hint", "兼容旧服务器" in classify(
+            "Unable to negotiate with 1.1.1.1 port 22: no matching host key type found. Their offer: ssh-rsa,ssh-dss", "password"))
 
         # 4b. 同一 IP 多端口：各自一条记录，别名自动区分，ssh config 里裸 IP 不再指向其中某一台
         st.upsert("10.0.0.9", 2222, "admin", "")

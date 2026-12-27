@@ -848,6 +848,9 @@ def location_name(loc):
 
 KM_APP_NAME = "SshKeyManage"
 KEY_NAME = "id_ed25519_sshkm"
+LEGACY_KEY_NAME = "id_rsa_sshkm"   # 仅用于勾选「兼容旧服务器」的记录：OpenSSH 6.5 以下不支持 ed25519
+# 只对这些服务器放开 ssh-rsa（SHA-1），不放开 ssh-dss；用旧选项名 KeyTypes，新旧 OpenSSH 都认
+LEGACY_OPTS = (("HostKeyAlgorithms", "+ssh-rsa"), ("PubkeyAcceptedKeyTypes", "+ssh-rsa"))
 MARK_BEGIN = "# >>> SshKeyManage BEGIN (managed by ssh_key_manage.pyw, do not edit) >>>"
 MARK_END = "# <<< SshKeyManage END <<<"
 SSH_TIMEOUT = 40
@@ -859,7 +862,7 @@ CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
 RE_HOST = re.compile(r"^[A-Za-z0-9.:\-]{1,253}$")
 RE_USER = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,31}\$?$")
 RE_ALIAS = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
-RE_PUBKEY = re.compile(r"^(ssh-ed25519) ([A-Za-z0-9+/=]+)( [A-Za-z0-9_.@:\-]*)?$")
+RE_PUBKEY = re.compile(r"^(ssh-ed25519|ssh-rsa) ([A-Za-z0-9+/=]+)( [A-Za-z0-9_.@:\-]*)?$")
 
 
 class SshError(Exception):
@@ -882,8 +885,12 @@ def ssh_dir():
     return os.path.join(os.path.expanduser("~"), ".ssh")
 
 
-def key_path():
-    return os.path.join(ssh_dir(), KEY_NAME)
+def key_path(legacy=False):
+    return os.path.join(ssh_dir(), LEGACY_KEY_NAME if legacy else KEY_NAME)
+
+
+def legacy_args(legacy):
+    return [x for k, v in LEGACY_OPTS for x in ("-o", f"{k}={v}")] if legacy else []
 
 
 def ssh_config_path():
@@ -1038,14 +1045,14 @@ def key_comment():
     return re.sub(r"[^A-Za-z0-9_.@\-]", "_", raw)
 
 
-def ensure_key():
+def ensure_key(legacy=False):
     """确保专用密钥存在，返回公钥行。"""
-    priv = key_path()
+    priv = key_path(legacy)
     pub = priv + ".pub"
     keygen = find_tool("ssh-keygen")
     if not os.path.exists(priv):
         os.makedirs(ssh_dir(), exist_ok=True)
-        rc, out = run_cmd([keygen, "-q", "-t", "ed25519", "-N", "", "-C", key_comment(), "-f", priv], timeout=30)
+        rc, out = run_cmd([keygen, "-q", *(("-t", "rsa", "-b", "3072") if legacy else ("-t", "ed25519")), "-N", "", "-C", key_comment(), "-f", priv], timeout=30)
         if rc != 0 or not os.path.exists(priv):
             raise SshError(f"生成密钥失败：{out.strip()}")
     if not os.path.exists(pub):
@@ -1088,6 +1095,7 @@ echo SSHKM_ADDED
 SSH_ERROR_RULES = [
     (("REMOTE HOST IDENTIFICATION HAS CHANGED", "Host key verification failed"),
      "服务器主机指纹与本机记录不一致（服务器重装过，或存在中间人）"),
+    (("no matching host key type",), "服务器 SSH 版本过旧，新版 OpenSSH 默认拒绝其主机密钥。请在「SSH 免密登录管理」里为它勾选「兼容旧服务器」并配置免密后重试"),
     (("Connection refused",), "连接被拒绝：端口不对，或服务器 sshd 没有运行"),
     (("timed out", "Operation timed out", "超过"), "连接超时：IP/端口不通，或被安全组/防火墙拦截"),
     (("Could not resolve hostname",), "无法解析主机名"),
@@ -1123,15 +1131,26 @@ def ssh_failure(out, mode):
     return SshError(msg, raw)
 
 
+def km_legacy(server, path=None):
+    """该服务器在共用记录里是否勾选了「兼容旧服务器」（只在 ssh_key_manage.pyw 里设置）。"""
+    try:
+        with open(path or km_store_path(), encoding="utf-8") as f:
+            hosts = json.load(f).get("hosts") or {}
+        return hosts.get(f"{server.ip}:{int(server.port)}", {}).get("legacy") is True
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
 def ssh_common(server):
     return ["-T", "-p", str(server.port),
             "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+            *legacy_args(km_legacy(server))]
 
 
-def ssh_key_args():
-    return ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-i", key_path()]
+def ssh_key_args(server):
+    return ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-i", key_path(km_legacy(server))]
 
 
 def ssh_password(server, script, password):
@@ -1158,7 +1177,7 @@ def ssh_password(server, script, password):
 
 def ssh_probe(server):
     """只用专用密钥登录（BatchMode，绝不弹密码）。"""
-    return run_ssh([find_tool("ssh"), *ssh_common(server), *ssh_key_args(),
+    return run_ssh([find_tool("ssh"), *ssh_common(server), *ssh_key_args(server),
                     server.host, "echo BGP_OK"])
 
 
@@ -1172,7 +1191,7 @@ def clear_host_key(server):
 
 def ssh_session_argv(server):
     """常驻会话的 ssh 命令行（只用密钥，不含密码）。"""
-    return [find_tool("ssh"), *ssh_common(server), *ssh_key_args(),
+    return [find_tool("ssh"), *ssh_common(server), *ssh_key_args(server),
             "-o", "LogLevel=ERROR", server.host, "sh"]
 
 
@@ -1190,7 +1209,8 @@ def open_ssh_backend(server):
 
 def open_ssh_terminal(server, path=None):
     """新控制台窗口里打开已登录的 ssh 终端；给了 path 时先进入该目录并显示 git status。"""
-    args = [find_tool("ssh"), "-t", "-p", str(server.port), "-i", key_path(),
+    legacy = km_legacy(server)
+    args = [find_tool("ssh"), "-t", "-p", str(server.port), "-i", key_path(legacy), *legacy_args(legacy),
             "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new", server.host]
     if path:
         args.append(f"cd {remote_path_arg(path)} && git status; exec \"${{SHELL:-/bin/sh}}\" -l")
@@ -1213,8 +1233,9 @@ def render_block(hosts):
                   f"    HostName {h['ip']}",
                   f"    Port {h['port']}",
                   f"    User {h['user']}",
-                  f"    IdentityFile ~/.ssh/{KEY_NAME}",
+                  f"    IdentityFile ~/.ssh/{LEGACY_KEY_NAME if h.get('legacy') else KEY_NAME}",
                   "    IdentitiesOnly yes",
+                  *(f"    {k} {v}" for k, v in LEGACY_OPTS if h.get("legacy")),
                   "    ServerAliveInterval 30",
                   "    ServerAliveCountMax 3",
                   ""]
@@ -1344,14 +1365,15 @@ def km_record_ok(server, path=None):
                 v = validate(o["ip"], o.get("port", 22), o.get("user", ""), o.get("alias", ""))
             except SshError:
                 continue
-            deployed.append({"ip": v[0], "port": v[1], "user": v[2], "alias": v[3]})
+            deployed.append({"ip": v[0], "port": v[1], "user": v[2], "alias": v[3],
+                             "legacy": o.get("legacy") is True})
         write_ssh_config(deployed)
 
 
 def ssh_login(server, password=None):
     """确保专用密钥能登录 server，必要时用密码写入公钥；返回是否用了密码。
     失败抛 NeedPassword（需要密码）/ HostKeyChanged（指纹变化）/ SshError。"""
-    pub = ensure_key()
+    pub = ensure_key(km_legacy(server))
     rc, out = ssh_probe(server)
     if rc == 0 and "BGP_OK" in out:
         _record_host(server)
@@ -4624,6 +4646,17 @@ def run_selftest():
                 kc = f.read()
             check("ssh config：同 IP 多端口只用别名", "Host 10.9.9.9\n" in kc and "Host 10.9.9.9-2224\n" in kc
                   and "Port 2224" in kc, kc)
+            with open(kmp, encoding="utf-8") as f:
+                kd = json.load(f)
+            kd["hosts"]["10.9.9.9:2224"]["legacy"] = True
+            with open(kmp, "w", encoding="utf-8") as f:
+                json.dump(kd, f)
+            km_record_ok(Server("10.9.9.9", 2224, "admin"), kmp)
+            with open(ssh_config_path(), encoding="utf-8") as f:
+                kc = f.read()
+            check("兼容旧服务器：只影响勾选的记录", km_legacy(Server("10.9.9.9", 2224, "admin"), kmp)
+                  and not km_legacy(Server("10.9.9.9", 2222, "admin"), kmp)
+                  and kc.count("HostKeyAlgorithms +ssh-rsa") == 1 and kc.count(LEGACY_KEY_NAME) == 1, kc)
         finally:
             ssh_dir = real_ssh_dir
         try:
