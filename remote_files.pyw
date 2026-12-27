@@ -117,13 +117,14 @@ def find_ssh():
 
 
 class Host:
-    def __init__(self, ip, port, user, alias=""):
+    def __init__(self, ip, port, user, alias="", remark=""):
         self.ip, self.port, self.user, self.alias = ip, port, user, alias or ip
         self.key = f"{user}@{ip}:{port}"
+        self.name = remark or self.alias    # 界面显示名：优先用备注
 
     @property
     def label(self):
-        return self.key if self.alias == self.ip else f"{self.alias}（{self.key}）"
+        return self.key if self.name == self.ip else f"{self.name}（{self.key}）"
 
 
 def load_hosts(path=None):
@@ -140,10 +141,11 @@ def load_hosts(path=None):
         try:
             ip, user, port = str(h.get("ip") or key), str(h.get("user", "")), int(h.get("port", 22))
             alias = str(h.get("alias") or "")
+            remark = " ".join(str(h.get("remark") or "").split())[:64]
         except (AttributeError, TypeError, ValueError):
             continue
         if RE_HOST.match(ip) and RE_USER.match(user) and 1 <= port <= 65535:
-            hosts.append(Host(ip, port, user, alias))
+            hosts.append(Host(ip, port, user, alias, remark))
     return sorted(hosts, key=lambda x: (x.alias.lower(), x.port))
 
 
@@ -1119,7 +1121,7 @@ def transfer(src_srv, items, dst_srv, rdir, move, job):
         try:
             return srv.sftp("transfer")
         except ConnLost as e:
-            raise ConnLost(f"{srv.host.alias}：{e}")
+            raise ConnLost(f"{srv.host.name}：{e}")
     src, dst = connect(src_srv), connect(dst_srv)
     taken = {e.name for e in dst.listdir(rdir, job.token)}
 
@@ -1218,7 +1220,7 @@ def transfer(src_srv, items, dst_srv, rdir, move, job):
             elif move:
                 job.fail(path, "未完整复制，源文件已保留")
     except ConnLost as e:
-        lost = [x.host.alias for x, c in ((src_srv, src), (dst_srv, dst)) if not c.alive]
+        lost = [x.host.name for x, c in ((src_srv, src), (dst_srv, dst)) if not c.alive]
         raise ConnLost(f"{'、'.join(lost)}：{e}" if lost else str(e))
 
 
@@ -2079,7 +2081,7 @@ class App:
             self.cfg["last_paths"][key] = real
             self.all_entries = entries
             self.v_path.set(show(real))
-            self.root.title(f"{srv.host.alias} - {APP_TITLE}")
+            self.root.title(f"{srv.host.name} - {APP_TITLE}")
             self._fill_node(key, real, entries)
             self._reveal(key, real)
             if changed:
@@ -2358,7 +2360,7 @@ class App:
         else:
             self._add_task(title, {key, dst.host.key} if move else {dst.host.key},
                            lambda job: transfer(src, items, dst, rdir, move, job),
-                           f"{src.host.alias} → {dst.host.alias}")
+                           f"{src.host.name} → {dst.host.name}")
         self._update_controls()
 
     # ---- 传输与删除 ----
@@ -2443,7 +2445,7 @@ class App:
         if over is None:
             return
         self._add_task(f"下载 {self._title([p for p, _d, _s in items])}", (),
-                       lambda job: download(srv, items, d, job, over), f"{srv.host.alias} → {d}")
+                       lambda job: download(srv, items, d, job, over), f"{srv.host.name} → {d}")
 
     # ---- 拖出下载 ----
     def _drag_press(self, e):
@@ -2511,7 +2513,7 @@ class App:
     # ---- 任务 ----
     def _add_task(self, title, affected, fn, where=None):
         """任务串行执行。affected 为内容会变化的服务器 key，结束时若正在浏览其中之一则刷新。"""
-        iid = self.task_list.insert("", "end", values=(f"{title}    [{where or self.host.alias}]", "等待中", "", ""))
+        iid = self.task_list.insert("", "end", values=(f"{title}    [{where or self.host.name}]", "等待中", "", ""))
         self.task_list.see(iid)
         job = self.jobs[iid] = Job()
         self.tasks.put((iid, job, fn, affected))
@@ -2765,7 +2767,7 @@ class Editor:
 
     def _title(self):
         mark = "* " if self.text.edit_modified() else ""
-        self.top.title(f"{mark}{show(self.path)} - {self.srv.host.alias}")
+        self.top.title(f"{mark}{show(self.path)} - {self.srv.host.name}")
 
     def save(self, force=False):
         if self.saving or not (force or self.text.edit_modified()):
@@ -2861,12 +2863,14 @@ def selftest():
         hp = os.path.join(tmp, "hosts.json")
         with open(hp, "w", encoding="utf-8") as f:
             json.dump({"hosts": {
-                "10.0.0.1:22": {"ip": "10.0.0.1", "port": 22, "user": "root", "alias": "web"},
+                "10.0.0.1:22": {"ip": "10.0.0.1", "port": 22, "user": "root", "alias": "web",
+                                "remark": "澳大利亚(我的)"},
                 "10.0.0.2": {"port": "2222", "user": "admin"},
                 "a": {"ip": "-oProxyCommand=x", "port": 22, "user": "root"},
                 "b": {"ip": "1.1.1.1", "port": 22, "user": "-x"}, "c": None}}, f)
         hs = load_hosts(hp)
         check("读取服务器记录，跳过非法条目", [h.key for h in hs] == ["admin@10.0.0.2:2222", "root@10.0.0.1:22"])
+        check("备注优先显示", [h.label for h in hs] == ["admin@10.0.0.2:2222", "澳大利亚(我的)（root@10.0.0.1:22）"])
         check("无记录文件", load_hosts(hp + ".none") == [])
         cp = os.path.join(tmp, "cfg", "config.json")
         cfg = load_config(cp)

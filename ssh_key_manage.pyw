@@ -530,6 +530,11 @@ def validate(ip, port, user, alias):
     return ip, port, user, alias
 
 
+def clean_remark(text):
+    """备注只用于显示，允许中文和符号；换行、制表等控制字符并成空格，最长 64 字。"""
+    return " ".join("".join(c if c.isprintable() else " " for c in str(text or "")).split())[:64]
+
+
 class Store:
     def __init__(self, path=None):
         self.path = path or store_path()
@@ -549,6 +554,7 @@ class Store:
                     continue
                 self.hosts[host_key(v[0], v[1])] = {
                     "ip": v[0], "port": v[1], "user": v[2], "alias": v[3],
+                    "remark": clean_remark(h.get("remark")),
                     "deployed": bool(h.get("deployed")),
                     "status": h.get("status") if h.get("status") in (ST_NONE, ST_OK, ST_FAIL) else ST_NONE,
                     "message": str(h.get("message", ""))[:300],
@@ -582,8 +588,8 @@ class Store:
         with self.lock:
             return [host_key(h["ip"], h["port"]) for h in self.all()]
 
-    def upsert(self, ip, port, user, alias):
-        """按 IP + 端口新增或更新；改端口即新增一条记录，原端口的记录保留。别名留空自动生成。"""
+    def upsert(self, ip, port, user, alias, remark=None):
+        """按 IP + 端口新增或更新；改端口即新增一条记录，原端口的记录保留。别名留空自动生成；remark=None 保留原备注。"""
         ip, port, user, _ = validate(ip, port, user, alias)
         key = host_key(ip, port)
         alias = (alias or "").strip()
@@ -602,7 +608,8 @@ class Store:
             if h is None:
                 h = {"ip": ip, "port": port, "deployed": False, "status": ST_NONE, "message": "", "checked_at": 0}
                 self.hosts[key] = h
-            h.update(user=user, alias=alias)
+            h.update(user=user, alias=alias,
+                     remark=h.get("remark", "") if remark is None else clean_remark(remark))
             if changed:   # 换了账号，之前的部署结论不再可信
                 h.update(deployed=False, status=ST_NONE, message="账号已修改，需重新部署")
             self.save()
@@ -941,6 +948,7 @@ def auto_scroll(sb, widget, **pack_opts):
 
 class App:
     COLS = (("ip", "IP", 140), ("port", "端口", 60), ("user", "用户", 90), ("alias", "别名（ssh 名称）", 150),
+            ("remark", "备注", 130),
             ("status", "状态", 80), ("checked", "最后检测", 130), ("message", "说明", 360))
 
     def __init__(self):
@@ -988,8 +996,10 @@ class App:
         form.pack(fill="x", padx=pad, pady=(pad, 0))
         self.v_ip, self.v_port = tk.StringVar(), tk.StringVar(value="22")
         self.v_user, self.v_alias, self.v_pw = tk.StringVar(value="root"), tk.StringVar(), tk.StringVar()
+        self.v_remark = tk.StringVar()
         fields = (("IP", self.v_ip, 18, {}), ("端口", self.v_port, 6, {}), ("用户", self.v_user, 12, {}),
-                  ("别名(可空)", self.v_alias, 16, {}), ("密码", self.v_pw, 18, {"show": "●"}))
+                  ("别名(可空)", self.v_alias, 16, {}), ("备注(可空)", self.v_remark, 16, {}),
+                  ("密码", self.v_pw, 18, {"show": "●"}))
         for i, (label, var, width, kw) in enumerate(fields):
             form.columnconfigure(i, weight=width)
             ttk.Label(form, text=label).grid(row=0, column=i, padx=6, sticky="w")
@@ -1000,7 +1010,7 @@ class App:
             if label == "密码":
                 e.bind("<Return>", lambda _e: self.save_and_deploy())
         btns = ttk.Frame(form)
-        btns.grid(row=2, column=0, columnspan=5, sticky="ew", padx=6)
+        btns.grid(row=2, column=0, columnspan=len(fields), sticky="ew", padx=6)
         self.b_deploy = ttk.Button(btns, text="保存并配置免密", style="Primary.TButton", command=self.save_and_deploy)
         self.b_deploy.pack(side="left")
         self.b_save = ttk.Button(btns, text="仅保存", command=self.save_only)
@@ -1077,7 +1087,7 @@ class App:
             status = ST_RUN if key in self.running else h["status"]
             tag = {ST_OK: "ok", ST_FAIL: "bad", ST_RUN: "run"}.get(status, "muted")
             self.tree.insert("", "end", iid=key, tags=(tag,), values=(
-                h["ip"], h["port"], h["user"], h["alias"], status, fmt_time(h["checked_at"]),
+                h["ip"], h["port"], h["user"], h["alias"], h["remark"], status, fmt_time(h["checked_at"]),
                 "进行中…" if key in self.running else h["message"]))
         keep = [i for i in sel if self.tree.exists(i)]
         if keep:
@@ -1099,12 +1109,14 @@ class App:
                 self.v_user.set(h["user"])
                 auto = (h["ip"], default_alias(h["ip"], h["port"], [{"ip": h["ip"]}]))
                 self.v_alias.set("" if h["alias"] in auto else h["alias"])
+                self.v_remark.set(h["remark"])
 
     def clear_form(self):
         self.v_ip.set("")
         self.v_port.set("22")
         self.v_user.set("root")
         self.v_alias.set("")
+        self.v_remark.set("")
         self.v_pw.set("")
         self.tree.selection_remove(*self.tree.selection())
         self.e_ip.focus_set()
@@ -1134,7 +1146,8 @@ class App:
 
     def _save_form(self):
         try:
-            h = self.store.upsert(self.v_ip.get(), self.v_port.get(), self.v_user.get(), self.v_alias.get())
+            h = self.store.upsert(self.v_ip.get(), self.v_port.get(), self.v_user.get(), self.v_alias.get(),
+                                  self.v_remark.get())
         except KmError as e:
             messagebox.showerror("输入有误", str(e), parent=self.root)
             return None
@@ -1435,6 +1448,15 @@ def selftest():
         with open(st.path, encoding="utf-8") as f:
             check("no password stored", "password" not in f.read().lower())
         check("store reload", Store(st.path).get("10.0.0.1:22")["user"] == "ubuntu")
+
+        # 4a. 备注：可用中文和符号，改备注不影响免密状态，不写入 ssh config
+        st.update("10.0.0.1:22", deployed=True, status=ST_OK)
+        rh = st.upsert("10.0.0.1", 22, "ubuntu", "web1", " 澳大利亚(我的)\n")
+        check("remark saved", rh["remark"] == "澳大利亚(我的)" and rh["deployed"] and rh["status"] == ST_OK)
+        check("remark reload", Store(st.path).get("10.0.0.1:22")["remark"] == "澳大利亚(我的)")
+        check("remark kept when omitted", st.upsert("10.0.0.1", 22, "ubuntu", "web1")["remark"] == "澳大利亚(我的)")
+        check("remark not in ssh config", "澳大利亚" not in render_block([st.get("10.0.0.1:22")]))
+        check("remark cleared", st.upsert("10.0.0.1", 22, "ubuntu", "web1", "")["remark"] == "")
 
         # 4b. 同一 IP 多端口：各自一条记录，别名自动区分，ssh config 里裸 IP 不再指向其中某一台
         st.upsert("10.0.0.9", 2222, "admin", "")
