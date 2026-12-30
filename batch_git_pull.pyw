@@ -12,7 +12,8 @@ BatchGitPull —— 批量对「总项目文件夹」下的多个 git 仓库执�
 
 批量只做 git pull；界面上可对单个仓库「提交并推送 / 推送」（先提交，再拉取合并远端，最后推送）。
 界面左侧是目录列表（只是本地记录，移除不删任何文件），右侧可在当前目录下 git clone 新项目。
-从不执行 stash / reset / checkout / clean / force push，失败如实报告。
+从不执行 stash / checkout / force push，失败如实报告。
+reset / clean 只用于「放弃本地修改」：由用户选中仓库、在清单对话框里确认后才执行。
 
 服务器模式：首次连接用密码登录一次，把本机专用公钥写入服务器 ~/.ssh/authorized_keys，
 之后全部用密钥登录（与 ssh_key_manage.pyw 共用同一把密钥 ~/.ssh/id_ed25519_sshkm）。
@@ -97,6 +98,7 @@ BAD_STATUSES = (ST_FAIL, ST_TIMEOUT, ST_CONFLICT)
 ACT_COMMIT_PUSH = "提交并推送"
 ACT_PUSH = "推送"
 ACT_RESOLVE = "编辑冲突"
+ACT_DISCARD = "放弃本地修改"
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -1569,8 +1571,8 @@ def pull_repo(repo, ff_only=True, token=None):
     return done(ST_UPDATED, f"+{n} 个提交" if n else "已更新")
 
 
-def pull_many(items, ff_only, jobs, token, on_start=None, on_result=None):
-    """items: [(key, Repo)]；回调在工作线程中调用。"""
+def pull_many(items, ff_only, jobs, token, on_start=None, on_result=None, work=None):
+    """items: [(key, Repo)]；回调在工作线程中调用。work(repo, token) 可替换默认的拉取动作。"""
     jobs = max(1, min(MAX_JOBS, int(jobs)))
 
     def one(key, repo):
@@ -1580,7 +1582,7 @@ def pull_many(items, ff_only, jobs, token, on_start=None, on_result=None):
             if on_start:
                 on_start(key)
             try:
-                res = pull_repo(repo, ff_only, token)
+                res = work(repo, token) if work else pull_repo(repo, ff_only, token)
             except Exception:
                 res = PullResult(ST_FAIL, "内部错误（详见详情）", traceback.format_exc(), 0.0)
         if on_result:
@@ -1945,6 +1947,111 @@ def commit_push_repo(repo, message=None, paths=(), token=None):
         if msg != MSG_PUSH_REJECTED or attempt:
             return done(ST_FAIL, f"{prefix()}推送失败：{msg}")
     return done(ST_FAIL, f"{prefix()}推送失败")
+
+
+# ---------------------------------------------------------------------------
+# 放弃本地修改（唯一会执行 reset / clean 的地方，必须先由用户在清单对话框里确认）
+# 流程：git fetch → git reset --hard HEAD → [git clean -fd] → git reset --keep 上游。
+# 先获取远端，失败则什么都不动；被 .gitignore 忽略的文件从不清理。
+# ---------------------------------------------------------------------------
+
+@dataclass
+class LocalWork:
+    """一个仓库里会被放弃的内容。"""
+    error: str = ""
+    changes: list = field(default_factory=list)
+    commits: list = field(default_factory=list)   # 未推送的提交（"短哈希 标题"）
+    merging: bool = False
+
+    @property
+    def dirty(self):
+        return bool(self.changes or self.commits or self.merging)
+
+
+def list_local_work(repo, token=None):
+    """读取会被放弃的改动与未推送提交，供确认对话框使用（只读）。"""
+    cs = list_changes(repo, token)
+    if not cs.ok:
+        return LocalWork(error=cs.error)
+    r = backend_of(repo).run_git(repo.path, ["log", "--format=%h %s", "@{u}..HEAD"],
+                                 CHECK_TIMEOUT, token)
+    if r.rc != 0 or r.timed_out:
+        return LocalWork(error=classify_error(r.text) or "读取未推送提交失败")
+    return LocalWork("", cs.changes, [ln for ln in r.out.splitlines() if ln.strip()], cs.merging)
+
+
+def discard_repo(repo, clean=False, token=None):
+    """放弃本地改动与未推送提交，使当前分支与上游一致；clean=True 时一并删除未跟踪文件。"""
+    token = token or CancelToken()
+    be = backend_of(repo)
+    t0 = time.monotonic()
+    logs = []
+    discarded = False
+
+    def git(args, timeout=CHECK_TIMEOUT):
+        r = be.run_git(repo.path, args, timeout, token)
+        logs.append(r.render())
+        return r
+
+    def done(status, msg):
+        if discarded and status != ST_UPDATED:
+            msg = "本地改动已放弃，但未更新到远端：" + msg
+        return PullResult(status, msg, "\n\n".join(logs), time.monotonic() - t0)
+
+    def bad(r, what=""):
+        if token.cancelled:
+            return done(ST_CANCEL, "已取消")
+        if r.timed_out:
+            return done(ST_TIMEOUT, f"命令执行超过 {r.timeout:.0f} 秒，已终止")
+        if r.rc != 0:
+            return done(ST_FAIL, what or classify_error(r.text) or f"git 退出码 {r.rc}")
+        return None
+
+    if token.cancelled:
+        return done(ST_CANCEL, "已取消")
+
+    # 1. 预检与获取远端：到这里为止不改动工作区
+    r = git(["rev-parse", "--absolute-git-dir"])
+    if (x := bad(r)):
+        return x
+    git_dir = r.out.strip()
+    if any(be.exists(be.join(git_dir, d), token) for d in ("rebase-merge", "rebase-apply")):
+        return done(ST_FAIL, MSG_REBASE_PENDING)
+    r = git(["symbolic-ref", "--short", "-q", "HEAD"])
+    if (x := bad(r, MSG_DETACHED if r.rc == 1 else "")):
+        return x
+    r = git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    if (x := bad(r, MSG_NO_UPSTREAM)):
+        return x
+    r = git(["fetch"], PULL_TIMEOUT)
+    if (x := bad(r)):
+        return x
+    r = git(["rev-parse", "--short", "HEAD"])
+    if (x := bad(r)):
+        return x
+    old = r.out.strip()
+    r = git(["rev-list", "--count", "@{u}..HEAD"])
+    if (x := bad(r)):
+        return x
+    ahead = r.out.strip() != "0"
+
+    # 2. 放弃改动
+    r = git(["reset", "--hard", "HEAD"], PULL_TIMEOUT)
+    if (x := bad(r)):
+        return x
+    discarded = True
+    if clean:
+        r = git(["clean", "-fd"], PULL_TIMEOUT)
+        if (x := bad(r)):
+            return x
+
+    # 3. 对齐上游。用 --keep 而不是 --hard：后者会悄悄覆盖同名的未跟踪文件，前者会报错停下
+    r = git(["reset", "--keep", "@{u}"], PULL_TIMEOUT)
+    if (x := bad(r, "未跟踪文件与远端文件同名，请先移走或勾选删除未跟踪文件"
+                 if "untracked" in r.text.lower() else "")):
+        return x
+    return done(ST_UPDATED, "已放弃本地修改" + (f"（原提交 {old}）" if ahead else ""))
+
 
 # ---------------------------------------------------------------------------
 # 克隆（在当前目录下 git clone 一个新项目；本机或服务器）
@@ -2545,6 +2652,9 @@ class App:
         self.btn_clone.pack(side="right")
         self.btn_pull_sel = ttk.Button(top, text="更新选中项目", command=self.pull_selected)
         self.btn_pull_sel.pack(side="right", padx=4)
+        self.btn_discard = ttk.Button(top, text=ACT_DISCARD + "…", style="Danger.TButton",
+                                      command=self.discard_selected)
+        self.btn_discard.pack(side="right", padx=(self.px(8), 0))
 
         paned = ttk.PanedWindow(right, orient="vertical")
         paned.pack(fill="both", expand=True)
@@ -2599,6 +2709,9 @@ class App:
         self.menu.add_command(label="更新此项目（git pull）",
                               command=lambda: self.start_pull([self.menu_iid]))
         self.menu.add_command(label=ACT_COMMIT_PUSH, command=lambda: self.do_action(self.menu_iid))
+        self.menu.add_separator()
+        self.menu.add_command(label=ACT_DISCARD + "…",
+                              command=lambda: self.discard_selected([self.menu_iid]))
 
     # ---- 状态 ----
     def _set_status(self, text):
@@ -2615,6 +2728,7 @@ class App:
         self.btn_del_dir.state(["disabled"] if self.running else ["!disabled"])
         self.btn_start.state(["!disabled"] if (not busy and has_rows) else ["disabled"])
         self.btn_pull_sel.state(["!disabled"] if (not busy and has_rows) else ["disabled"])
+        self.btn_discard.state(["!disabled"] if (not busy and has_rows) else ["disabled"])
         self.btn_clone.state(["!disabled"] if (not busy and self.scan_ok) else ["disabled"])
         self.btn_stop.state(["!disabled"] if (self.running and not self.token.cancelled) else ["disabled"])
         self.btn_check.configure(text="检查中…" if self.checking else "检查状态")
@@ -3073,6 +3187,7 @@ class App:
         self.menu.entryconfigure(3, label=(act + ("…" if act == ACT_COMMIT_PUSH else ""))
                                  if act else "提交推送（无需操作）",
                                  state="normal" if act and not busy else "disabled")
+        self.menu.entryconfigure(5, state="disabled" if busy else "normal")
         try:
             self.menu.tk_popup(e.x_root, e.y_root)
         finally:
@@ -3151,14 +3266,15 @@ class App:
         self.detail.insert("1.0", text)
 
     # ---- 执行 ----
-    def start_pull(self, only=None):
+    def start_pull(self, only=None, work=None, what="拉取"):
+        """work(repo, token)：替换默认的拉取动作（放弃本地修改时使用），what 为其显示名。"""
         if self.running or self.scanning:
             return
         if self.checking:
             # 后台 fetch 与 pull 同时写同一仓库会争抢引用锁：先停检查，检查线程结束后再拉取
-            self.pending = lambda: self.start_pull(only)
+            self.pending = lambda: self.start_pull(only, work, what)
             self.check_token.cancel()
-            self._set_status("正在停止状态检查，随后开始拉取…")
+            self._set_status(f"正在停止状态检查，随后开始{what}…")
             return
         if only is None:
             targets = [iid for iid in self.tree.get_children() if self.rows[iid]["checked"]]
@@ -3197,16 +3313,17 @@ class App:
         self._update_summary()
         self._show_detail()
         mode = "仅快进" if ff_only else "合并"
-        self._set_status(f"正在拉取 {len(targets)} 个仓库（{mode}，并发 {jobs}）…")
+        self._set_status(f"正在{what} {len(targets)} 个仓库（{mode}，并发 {jobs}）…" if work is None
+                         else f"正在{what}：{len(targets)} 个仓库…")
         items = [(iid, self.rows[iid]["repo"]) for iid in targets]
-        threading.Thread(target=self._run_worker, args=(items, ff_only, jobs, self.token),
+        threading.Thread(target=self._run_worker, args=(items, ff_only, jobs, self.token, work),
                          daemon=True).start()
 
-    def _run_worker(self, items, ff_only, jobs, token):
+    def _run_worker(self, items, ff_only, jobs, token, work=None):
         try:
             pull_many(items, ff_only, jobs, token,
                       on_start=lambda k: self.events.put(("start", k)),
-                      on_result=lambda k, res: self.events.put(("result", k, res)))
+                      on_result=lambda k, res: self.events.put(("result", k, res)), work=work)
         except Exception:
             self.events.put(("error", traceback.format_exc()))
         finally:
@@ -3247,6 +3364,45 @@ class App:
             self._set_status("请先在列表中选中要更新的项目")
             return
         self.start_pull(sel)
+
+    # ---- 放弃本地修改 ----
+    def discard_selected(self, iids=None):
+        if self.running or self.scanning:
+            return
+        sel = [iid for iid in (iids or self.tree.selection()) if iid in self.rows]
+        if not sel:
+            self._set_status("请先在列表中选中要放弃修改的项目")
+            return
+        items = [(iid, self.rows[iid]["repo"]) for iid in sel]
+        self._set_status(f"正在读取 {len(items)} 个项目的本地修改…")
+        threading.Thread(target=self._local_work_worker, args=(self.scan_gen, items, self._jobs()),
+                         daemon=True).start()
+
+    def _local_work_worker(self, gen, items, jobs):
+        def one(item):
+            try:
+                return (*item, list_local_work(item[1]))
+            except Exception as ex:
+                return (*item, LocalWork(error=f"{type(ex).__name__}: {ex}"))
+
+        with ThreadPoolExecutor(max_workers=jobs) as ex:
+            self.events.put(("local_work", gen, list(ex.map(one, items))))
+
+    def _on_local_work(self, gen, found):
+        if gen != self.scan_gen or self.running or self.scanning or self.destroyed:
+            return
+        errors = [f"{repo.name}：{w.error}" for _, repo, w in found if w.error]
+        todo = [(iid, repo, w) for iid, repo, w in found if not w.error and w.dirty]
+        if not todo:
+            self._set_status("；".join(errors) or "选中的项目没有本地修改")
+            return
+        self._set_status("；".join(errors))
+        dlg = DiscardDialog(self, todo)
+        if dlg.result is None or gen != self.scan_gen:
+            return
+        clean = dlg.result
+        self.start_pull([iid for iid, _, _ in todo],
+                        lambda repo, token: discard_repo(repo, clean, token), ACT_DISCARD)
 
     # ---- 克隆 ----
     def clone_project(self):
@@ -3663,6 +3819,8 @@ class App:
             self._on_op_done(ev[1], ev[2])
         elif kind == "clone_done":
             self._on_clone_done(ev[1], ev[2], ev[3])
+        elif kind == "local_work":
+            self.root.after_idle(lambda: self._on_local_work(ev[1], ev[2]))
         elif kind == "changes":
             # 对话框是模态的（内部有事件循环），放到 after_idle 里打开，避免阻塞本次队列处理
             self.root.after_idle(lambda: self._on_changes(ev[1], ev[2], ev[3]))
@@ -3956,6 +4114,76 @@ class CommitDialog:
             self.note_var.set("请至少勾选一个文件")
             return
         self.result = (message, [c.path for c in chosen if c.needs_add])
+        self.top.destroy()
+
+    def cancel(self):
+        self.result = None
+        self.top.destroy()
+
+
+class DiscardDialog:
+    """模态对话框：列出将被放弃的内容。result = 是否删除未跟踪文件，取消为 None。"""
+
+    def __init__(self, app, todo):
+        self.result = None
+        px = app.px
+        top = self.top = tk.Toplevel(app.root)
+        top.title(f"{ACT_DISCARD} - " + (todo[0][1].name if len(todo) == 1 else f"{len(todo)} 个项目"))
+        top.transient(app.root)
+        top.geometry(f"{min(px(860), app.root.winfo_width())}x{min(px(560), app.root.winfo_height())}")
+        top.minsize(px(600), px(320))
+        frm = ttk.Frame(top, padding=px(8))
+        frm.pack(fill="both", expand=True)
+
+        bottom = ttk.Frame(frm)
+        bottom.pack(side="bottom", fill="x", pady=(8, 0))
+        self.clean_var = tk.BooleanVar(value=False)
+        untracked = sum(c.untracked for _, _, w in todo for c in w.changes)
+        if untracked:
+            ttk.Checkbutton(bottom, text=f"同时删除未跟踪文件（{untracked} 项）", variable=self.clean_var,
+                            command=self._render).pack(side="left")
+        cancel = ttk.Button(bottom, text="取消", command=self.cancel)
+        cancel.pack(side="right")
+        self.btn_ok = ttk.Button(bottom, text="放弃并更新", style="Danger.TButton", command=self.ok)
+        self.btn_ok.pack(side="right", padx=6)
+
+        lf = card_frame(frm)
+        lf.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(lf, columns=("repo", "kind", "item"), show="headings")
+        for c, text, w in (("repo", "项目", 150), ("kind", "状态", 130), ("item", "内容", 480)):
+            self.tree.heading(c, text=text, anchor="w")
+            self.tree.column(c, width=px(w), anchor="w", stretch=(c == "item"))
+        vsb = ttk.Scrollbar(lf, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=auto_scroll(vsb, self.tree, side="right", fill="y"))
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.tag_configure("lost", foreground="#cf222e")
+        self.tree.tag_configure("kept", foreground="#808080")
+        self.untracked = []
+        for _, repo, w in todo:
+            if w.merging:
+                self.tree.insert("", "end", values=(repo.name, "合并未提交", ""), tags=("lost",))
+            for c in w.commits:
+                self.tree.insert("", "end", values=(repo.name, "未推送提交", c), tags=("lost",))
+            for c in w.changes:
+                iid = self.tree.insert("", "end", values=(repo.name, c.label, c.path), tags=("lost",))
+                if c.untracked:
+                    self.untracked.append(iid)
+        self._render()
+        top.bind("<Escape>", lambda e: self.cancel())
+        top.protocol("WM_DELETE_WINDOW", self.cancel)
+        top.grab_set()
+        cancel.focus_set()   # 默认焦点在「取消」，避免误按回车/空格
+        top.wait_window()
+
+    def _render(self):
+        clean = self.clean_var.get()
+        for iid in self.untracked:
+            repo, _, path = self.tree.item(iid, "values")
+            self.tree.item(iid, values=(repo, "未跟踪" if clean else "未跟踪（保留）", path),
+                           tags=("lost" if clean else "kept",))
+
+    def ok(self):
+        self.result = bool(self.clean_var.get())
         self.top.destroy()
 
     def cancel(self):
@@ -4520,6 +4748,62 @@ def run_selftest():
         check("提交推送: 无上游 -> 失败且未提交", r.status == ST_FAIL and head(rp.path) == before,
               f"{r.status} {r.message}")
 
+        out("\n== 放弃本地修改 ==")
+        bare, seed = new_remote("d_all")
+        rp = cclone(bare, "d_all")
+        write(os.path.join(seed, ".gitignore"), "*.log\n")
+        push_change(seed, "a.txt", "remote\n")
+        write(os.path.join(rp.path, "b.txt"), "committed\n")
+        g(rp.path, "commit", "-q", "-am", "local only")
+        write(os.path.join(rp.path, "a.txt"), "local\n")
+        write(os.path.join(rp.path, "staged.txt"), "s\n")
+        g(rp.path, "add", "staged.txt")
+        write(os.path.join(rp.path, "new.txt"), "n\n")
+        write(os.path.join(rp.path, "x.log"), "log\n")
+        w = list_local_work(rp)
+        check("放弃: 清单含提交与改动", len(w.commits) == 1 and "local only" in w.commits[0]
+              and {"a.txt", "staged.txt", "new.txt"} <= {c.path for c in w.changes}, str(w))
+        old = g(rp.path, "rev-parse", "--short", "HEAD")
+        r = discard_repo(rp)
+        check("放弃: 与远端一致", r.status == ST_UPDATED and old in r.message
+              and head(rp.path) == head(seed) and read(os.path.join(rp.path, "a.txt")) == "remote\n"
+              and read(os.path.join(rp.path, "b.txt")) == "b1\n"
+              and not os.path.exists(os.path.join(rp.path, "staged.txt")), f"{r.status} {r.message}")
+        check("放弃: 默认保留未跟踪文件", os.path.exists(os.path.join(rp.path, "new.txt")))
+        r = discard_repo(rp, True)
+        check("放弃: 勾选后删除未跟踪、保留被忽略文件", r.status == ST_UPDATED
+              and not os.path.exists(os.path.join(rp.path, "new.txt"))
+              and os.path.exists(os.path.join(rp.path, "x.log")), f"{r.status} {r.message}")
+        check("放弃: 之后已同步", sync_text(check_repo(rp)) == "已同步" and not list_local_work(rp).dirty)
+
+        push_change(seed, "same.txt", "remote\n")
+        write(os.path.join(rp.path, "same.txt"), "mine\n")
+        r = discard_repo(rp)
+        check("放弃: 同名未跟踪文件不被覆盖", r.status == ST_FAIL and "同名" in r.message
+              and read(os.path.join(rp.path, "same.txt")) == "mine\n", f"{r.status} {r.message}")
+        r = discard_repo(rp, True)
+        check("放弃: 删除未跟踪后可更新", r.status == ST_UPDATED
+              and read(os.path.join(rp.path, "same.txt")) == "remote\n", f"{r.status} {r.message}")
+
+        push_change(seed, "a.txt", "remote 2\n")
+        write(os.path.join(rp.path, "a.txt"), "local 2\n")
+        commit_push_repo(rp, "conflict", ["a.txt"])
+        check("放弃: 前置为冲突状态", check_repo(rp, fetch=False).conflicts == 1)
+        r = discard_repo(rp)
+        s = check_repo(rp, fetch=False)
+        check("放弃: 冲突中可还原", r.status == ST_UPDATED and sync_text(s) == "已同步",
+              f"{r.status} {r.message} {sync_text(s)}")
+
+        write(os.path.join(rp.path, "a.txt"), "keep me\n")
+        g(rp.path, "remote", "set-url", "origin", os.path.join(tmp, "missing.git"))
+        r = discard_repo(rp, True)
+        check("放弃: 获取远端失败 -> 本地不动", r.status == ST_FAIL
+              and read(os.path.join(rp.path, "a.txt")) == "keep me\n", f"{r.status} {r.message}")
+        g(rp.path, "checkout", "-q", "-b", "feature")
+        r = discard_repo(rp)
+        check("放弃: 无上游 -> 本地不动", r.status == ST_FAIL and r.message == MSG_NO_UPSTREAM
+              and read(os.path.join(rp.path, "a.txt")) == "keep me\n", f"{r.status} {r.message}")
+
         out("\n== 扫描 ==")
         os.makedirs(os.path.join(work, "plain"))
         write(os.path.join(work, "readme.txt"), "x")
@@ -4773,6 +5057,13 @@ def run_selftest():
                 r = commit_push_repo(rr["r_conflict"], cs.merge_msg, [])
                 check("远程: 解决后推送", r.status == ST_PUSHED and
                       g(b_cf, "show", "main:a.txt") == "resolved", f"{r.status} {r.message}")
+
+                write(os.path.join(cf, "a.txt"), "local\n")
+                write(os.path.join(cf, "新 文件.txt"), "n\n")
+                r = discard_repo(rr["r_conflict"], True)
+                check("远程: 放弃本地修改", r.status == ST_UPDATED and
+                      sync_text(check_repo(rr["r_conflict"], fetch=False)) == "已同步",
+                      f"{r.status} {r.message}")
 
                 ns = argparse.Namespace(root=rwork.replace("\\", "/"), only="r_up,r_behind",
                                         merge=False, jobs=2, status=False)
