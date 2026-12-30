@@ -72,6 +72,14 @@ EXCLUDE = (
 STRICT = ("conf", "config", "configs", ".env*", "*.env", "config*.php", "*config.php", "database.php",
           "db*.php", "settings.py", "application*.yml", "application*.yaml", "application*.properties")
 
+# 第三方库：只查固定格式的密钥和已知密码
+THIRD = ("vendor", "vendors", "bower_components", "third_party", "third-party", "thirdparty", "3rdparty", "site-packages",
+         "thinkphp", "smarty", "phpexcel", "phpqrcode", "phpmailer", "*libs/swoole/*", "ueditor", "kindeditor", "ckeditor",
+         "tinymce", "layui", "jquery*", "bootstrap*", "echarts*", "highcharts*", "*pdf/web/*", "*pdf/build/*",
+         "pdf.js", "pdf.worker.js", "composer.lock", "installed.json", "installed.php", "package-lock.json",
+         "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "go.sum", "poetry.lock", "gemfile.lock", "cargo.lock")
+SCOPES = (("all", "全项目（第三方库除外）"), ("conf", "仅 Conf 目录"))
+
 CODE_EXT = {"php", "inc", "phtml", "js", "mjs", "cjs", "ts", "json", "go", "java", "py", "cs", "kt", "dart", "rb", "lua"}
 HASH_COMMENT = {"php", "inc", "phtml", "py", "rb"}
 KV_EXT = {"ini", "env", "conf", "cfg", "properties", "yaml", "yml", "toml", "cnf"}
@@ -450,6 +458,14 @@ RE_KNOWN = re.compile(
 RE_PEM = re.compile(r"-----BEGIN [A-Z ]{0,30}(?:PRIVATE KEY|CERTIFICATE)[A-Z ]{0,10}-----(?P<v>.{1,20000}?)-----END ", re.S)
 RE_ENTROPY = re.compile(r"(?P<q>['\"])(?P<v>[A-Za-z0-9+/=_\-]{20,4000})(?P=q)")
 RE_BARE_KEY = re.compile(r"(?P<v>\bMI[ICG][A-Za-z0-9+/]{60,}={0,2})")  # 去掉头尾的裸 RSA 密钥
+RE_PUBLIC_KEY = re.compile(r"MI(?:GfMA0GCSq|IBI[jD]ANBg|ICI[jD]ANBg)")
+RE_IDNO = re.compile(r"(?<![0-9A-Za-z_.])(?P<v>[1-9]\d{5}(?:19|20)\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])(?![0-9A-Za-z_])")
+RE_CARD = re.compile(r"(?<![0-9A-Za-z_.])"
+                     r"(?P<v>(?:6[02]|4\d|5[1-5]|3[57]|9[58])(?:\d{14,17}|\d\d(?: \d{4}){3}(?: \d{1,3})?))(?![0-9A-Za-z_])")
+RE_PHONE = re.compile(r"(?<![0-9A-Za-z_.])(?:\+?86[ \-]?)?(?P<v>1[3-9]\d(?:\d{8}|[ \-]\d{4}[ \-]\d{4}))(?!\.?\d|[A-Za-z_])")
+# 密码所在行的行尾注释，常留有旧密码
+RE_TAIL = re.compile(r"[ \t;,)\]}]*(?://|#|/\*)(?P<c>[^\r\n]{1,300})")
+RE_TAIL_WORD = re.compile(r"(?<![!-~])(?=[^\s]*\d)(?=[^\s]*[A-Za-z])(?P<v>[A-Za-z0-9!@#$%^&*_+.\-]{6,60})(?![!-~])")
 RE_IP = re.compile(r"(?<![\d.])(?<![A-Za-z]/)(?P<v>(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d))(?![\d.])")
 
 BENIGN = {"required", "string", "text", "varchar", "char", "null", "nullable", "true", "false", "none", "int",
@@ -458,7 +474,20 @@ BENIGN = {"required", "string", "text", "varchar", "char", "null", "nullable", "
           "include", "same-origin", "omit"}
 
 
+COMMON = {"master", "slave", "default", "public", "private", "common", "system", "server", "client", "account", "username",
+          "access", "refresh", "session", "cookie", "production", "development", "testing", "release", "online"}
+
 ENV_REF = re.compile(r"\$\{[\w.]+\}|\$\([^)]*\)|%\w+%")  # ${X:-默认值} 不算，默认值可能就是密码
+# 引号从上一个字符串的结尾算起时，取到的是中间的拼接代码：' . $token . '、' .$row['、' + token + '
+GLUE = re.compile(
+    r"\s*[.+]\s*\$[A-Za-z_]\w*(?:(?:->|::)\$?\w+|\[[^\]]*\]?|\([^)]*\)?)*\s*(?:[.+,;)?].*)?|"
+    r"\s+[.+]\s+[A-Za-z_\\(].*|"
+    r"\s*[.+]\s*[A-Za-z_\\][\w.\\]*(?:\([^)]*\)?|\[[^\]]*\]?)*\s*(?:[.+]\s*|(?<=[(\[]))")
+DUMMY = re.compile(r"[*xX.#?\-]{3,}|</?[A-Za-z][^>]*>?|-----BEGIN [A-Z ]+-----(?:\\[rn])*")  # 打码示例、「密码：」后面的 HTML 标签、单独的密钥头
+TIME_NAME = re.compile(r"(?:expires?|expiry|expiration|time_?out|ttl|life_?time|interval|duration|seconds?)(?:_?(?:time|in|at))?$", re.I)
+CLASS_NAME = re.compile(r"(?:class(?:_?name)?|engine|handler|driver|adapter|provider|controller|module|"
+                        r"(?:^|_)(?:type|mode|method|index))$", re.I)
+CLASS_VALUE = re.compile(r"\\{0,2}[A-Za-z_]\w{0,60}(?:\\{1,2}\w{1,60}){0,8}")
 VAR_REF = re.compile(r"(?:\{?\$[A-Za-z_]\w*(?:->\w+|\[[^\]]*\])*\}?[\s,._:/%\-]*)+")
 
 
@@ -472,7 +501,7 @@ def benign(v):
         return True
     if re.match(r"[{\[]\s*(?:type|\$ref)\s*:", s):  # OpenAPI 之类的结构定义
         return True
-    if re.search(r"['\"]\s*[.+]|[.+]\s*['\"]", s):
+    if re.search(r"['\"]\s*[.+]|[.+]\s*['\"]", s) or GLUE.fullmatch(v) or DUMMY.fullmatch(s):
         return True
     if re.search(r"[\u4e00-\u9fff]", s) and not re.search(r"[!-~]{4,}", s):
         return True
@@ -495,14 +524,66 @@ def random_like(v):
     return any(re.search(r"\d", r) and re.search(r"[A-Za-z]", r) for r in runs) and entropy(v) >= 3.6
 
 
-def find_common(text, ext):
-    """所有文件都适用的规则，产出 (起, 止, 类型)。"""
+def is_time(name, v):
+    """过期时间之类的数字，不是密码。"""
+    return bool(re.fullmatch(r"\d{1,9}(?:\.\d+)?\s*(?:ms|[smhd])?", v.strip().strip("'\"")) and TIME_NAME.search(name))
+
+
+def is_class(name, v):
+    v = v.strip().strip("'\"")
+    return bool(CLASS_NAME.search(name) and CLASS_VALUE.fullmatch(v) and not random_like(v))
+
+
+def luhn(v):
+    n = [int(c) for c in re.sub(r"\D", "", v)][::-1]
+    return len(set(n)) > 2 and sum(n[::2] + [x * 2 - 9 * (x > 4) for x in n[1::2]]) % 10 == 0
+
+
+def idno_ok(v):
+    n = sum(int(c) * (2 ** (17 - i) % 11) for i, c in enumerate(v[:17])) % 11
+    return "10X98765432"[n] == v[17].upper()
+
+
+def emitter(text):
     def emit(regex, kind, check=None):
         for m in regex.finditer(text):
             v = m.group("v")
-            if not benign(v) and (check is None or check(v)):
+            if not benign(v) and (check is None or check(v)) and \
+                    not is_time(re.sub(r"\W+$", "", text[m.start():m.start("v")]), v):
                 yield m.start("v"), m.end("v"), kind
+    return emit
 
+
+def find_fixed(text):
+    """格式固定、几乎不会误报的密钥；第三方库只用这一组。"""
+    emit = emitter(text)
+    yield from emit(RE_KNOWN, "TOKEN")
+    yield from emit(RE_PEM, "TOKEN", lambda v: re.search(r"[A-Za-z0-9+/]{24,}", v))  # 只有头尾、中间是拼接代码的不算
+    yield from emit(RE_BARE_KEY, "TOKEN", lambda v: not RE_PUBLIC_KEY.match(v))
+
+
+def find_tail(text):
+    for regex in (RE_ASSIGN, RE_CALL):
+        for m in regex.finditer(text):
+            if benign(m.group("v")) and not TOKEN_RE.search(m.group("v")):
+                continue
+            t = RE_TAIL.match(text, m.end())
+            if not t:
+                continue
+            for r in (RE_LITERAL, RE_TAIL_WORD):
+                for x in r.finditer(t.group("c")):
+                    v = x.group("v")
+                    if len(v) >= 4 and not benign(v) and not re.search(r"\s|[\u4e00-\u9fff]", v):
+                        yield t.start("c") + x.start("v"), t.start("c") + x.end("v"), "PWD"
+
+
+def find_common(text, ext):
+    """业务代码都适用的规则，产出 (起, 止, 类型)。"""
+    emit = emitter(text)
+    yield from emit(RE_IDNO, "IDNO", idno_ok)
+    yield from emit(RE_CARD, "CARD", luhn)
+    yield from emit(RE_PHONE, "PHONE")
+    yield from find_tail(text)
     yield from emit(RE_ASSIGN, "PWD")
     yield from emit(RE_WEAK, "KEY", lambda v: len(v) >= 6 and re.search(r"\d", v) and not re.search(r"\s", v))
     yield from emit(RE_CALL, "PWD")
@@ -519,10 +600,13 @@ def find_common(text, ext):
     for regex in (RE_CONNSTR, RE_LIBPQ, RE_CLI):
         yield from emit(regex, "PWD")
     yield from emit(RE_BEARER, "TOKEN", lambda v: re.search(r"\d", v))
-    for regex in (RE_KNOWN, RE_PEM, RE_BARE_KEY):
-        yield from emit(regex, "TOKEN")
-    if ext not in ("lock", "sum"):  # 依赖锁文件里全是公开哈希
-        yield from emit(RE_ENTROPY, "TOKEN", random_like)
+    yield from find_fixed(text)
+    for m in RE_ENTROPY.finditer(text):
+        v = m.group("v")
+        # 公钥、base64 字符表、网页资源校验值都是公开内容
+        if random_like(v) and not benign(v) and not RE_PUBLIC_KEY.match(v) and not re.search(r"abcdefgh|0123456789", v, re.I) \
+                and not re.search(r"\bintegrity\s*[=:]\s*$", text[max(0, m.start() - 20):m.start()], re.I):
+            yield m.start("v"), m.end("v"), "TOKEN"
     yield from emit(RE_IP, "HOST", lambda v: not re.match(r"(?:127|0|255)\.", v))
     for m in RE_CONNECT.finditer(text):
         base = m.start("args")
@@ -604,25 +688,46 @@ def tokenize(text, ext):
     return out
 
 
-def comment_spans(text, a, b):
-    if re.search(r"[A-Za-z0-9]{3,}", text[a:b]):
-        yield a, b, "COMMENT"
+CRED_WORDS = re.compile(r"密码|口令|密钥|秘钥|授权码|账号|帐号|账户|帐户|用户名|旧|原来|以前|之前|改为|\b(?:old|user|account|root|admin|"
+                        r"host|key)|" + SENS, re.I)
+COMMENT_RISK = re.compile(
+    r"['\"`=@\\<>|&$]|://|[A-Za-z0-9\-]\.[A-Za-z0-9]|/[A-Za-z]|[A-Za-z_]\w*[ \t]*[:：][ \t]*[!-~]|"
+    r"[A-Za-z]\w*\d|\d[0-9_\-]*[A-Za-z]|\d{6}|[A-Za-z]{12}", re.A)
+
+
+class Comments(object):
+    """只保留纯说明文字；带取值、地址、代码或提到账号密码的注释整条替换。"""
+
+    def __init__(self, text):
+        self.text, self.end, self.hot = text, -1, False
+
+    def spans(self, a, b, force=False):
+        s = self.text[a:b]
+        near = self.end >= 0 and re.fullmatch(r"[\s/#;*]*", self.text[self.end:a])
+        self.hot = bool(CRED_WORDS.search(s) or (near and self.hot))  # 「密码」单独一行、取值在下一行
+        self.end = b
+        if re.search(r"[A-Za-z0-9]{3,}", s) and (force or self.hot or COMMENT_RISK.search(s)):
+            yield a, b, "COMMENT"
 
 
 def strict_code(text, ext):
     toks = tokenize(text, ext)
     key_end, key_name = -1, ""
     colon_key = ext not in ("php", "inc", "phtml")
+    comments = Comments(text)
     for idx, (kind, a, b) in enumerate(toks):
         val = text[a:b]
         if kind == "com":
-            yield from comment_spans(text, a, b)
+            line = text[max(text.rfind("\n", 0, a), text.rfind("\r", 0, a)) + 1:a]
+            yield from comments.spans(a, b, bool(SENS_RE.search(line)))  # 密码项的行尾注释一律替换
         elif kind == "code":
+            own = re.match(r"['\"]\s*\]?\s*(?:=>|=|:|,)\s*(-?\d[\d.]*)", val) if a == key_end else None
+            timed = own and is_time(key_name, own.group(1))
             for m in re.finditer(r"(?<![\w.])\d{6,}(?![\w.])", val):
-                yield a + m.start(), a + m.end(), "NUM"
-            m = re.match(r"['\"]\s*\]?\s*(?:=>|=|:|,)\s*(-?\d[\d.]*)", val)
-            if m and a == key_end and SENS_RE.search(key_name):
-                yield a + m.start(1), a + m.end(1), "PWD"
+                if not (timed and m.start() == own.start(1)):
+                    yield a + m.start(), a + m.end(), "NUM"
+            if own and not timed and SENS_RE.search(key_name):
+                yield a + own.start(1), a + own.end(1), "PWD"
         else:
             before = text[max(0, a - 80):a - 1].rstrip()
             after = text[b + 1:b + 40].lstrip()
@@ -640,19 +745,20 @@ def strict_code(text, ext):
             if not direct:
                 m = re.search(r"([\w]+)\s*(?:=|:)$", before)
                 name = m.group(1) if m else ""
-            if not val.strip() or TOKEN_RE.search(val) or ENV_REF.fullmatch(val.strip()):
+            if not val.strip() or TOKEN_RE.search(val) or ENV_REF.fullmatch(val.strip()) or is_time(name, val):
                 continue
-            if SENS_RE.search(name):
+            if SENS_RE.search(name) or re.search(r"auth$", name, re.I):  # REDIS_AUTH 也是密码
                 yield a, b, "PWD"
-            elif re.search(r"(?:auth|key)$", name, re.I):
+            elif re.search(r"key$", name, re.I):
                 yield a, b, "KEY"
-            elif KEEP_KEYS.match(name) or val.strip().lower() in BENIGN or len(val.strip()) == 1:
+            elif KEEP_KEYS.match(name) or val.strip().lower() in BENIGN or len(val.strip()) == 1 or is_class(name, val):
                 continue
             else:
                 yield a, b, "STR"
 
 
 def strict_kv(text):
+    comments = Comments(text)
     for m in re.finditer(r"[^\r\n]+", text):
         line, base = m.group(), m.start()
         s = line.strip()
@@ -661,21 +767,23 @@ def strict_kv(text):
         if not s or TOKEN_RE.search(s) or re.fullmatch(r"\[\[?[\w.\- ]+\]?\]|---|\.\.\.|[{}\[\]],?", s):
             continue
         if s[0] in "#;" or s.startswith("//"):
-            yield from comment_spans(text, lead + 1, end)
+            yield from comments.spans(lead + 1, end)
             continue
         kv = re.match(r"(?:-\s+)?(?:export\s+)?(['\"]?)([\w.\-/]{1,120})\1\s*[=:](?:\s+|(?=\S)|$)(.*)$", s)
         if not kv:
             yield lead, end, "STR"
             continue
         val, name = kv.group(3).strip(), kv.group(2)
-        if not val or ENV_REF.fullmatch(val.strip("'\"")) or val in ("|", ">", "|-", ">-", "{", "["):
+        if not val or ENV_REF.fullmatch(val.strip("'\"")) or val in ("|", ">", "|-", ">-", "{", "[") \
+                or is_time(name, val):
             continue
         a = lead + kv.start(3)
-        if SENS_RE.search(name):
+        if SENS_RE.search(name) or re.search(r"auth$", name, re.I):  # REDIS_AUTH 也是密码
             yield a, end, "PWD"
-        elif re.search(r"(?:auth|key)$", name, re.I):
+        elif re.search(r"key$", name, re.I):
             yield a, end, "KEY"
-        elif not (val.strip("'\"").lower() in BENIGN or KEEP_KEYS.match(name) or re.fullmatch(r"-?\d{1,5}", val)):
+        elif not (val.strip("'\"").lower() in BENIGN or KEEP_KEYS.match(name) or re.fullmatch(r"-?\d{1,5}", val)
+                  or is_class(name, val)):
             yield a, end, "STR"
 
 
@@ -685,9 +793,12 @@ def can_strict(ext):
 
 # ---------------------------------------------------------------- 脱敏
 
-def find_spans(text, ext, strict):
-    spans = list(find_common(text, ext))
-    if strict:
+def find_spans(text, ext, mode):
+    """mode：strict 配置文件 / code 业务代码 / third 第三方库 / skip 不在脱敏范围内。"""
+    if mode == "skip":
+        return []
+    spans = list(find_fixed(text) if mode == "third" else find_common(text, ext))
+    if mode == "strict":
         spans += list(strict_code(text, ext) if ext in CODE_EXT else strict_kv(text))
     return [s for s in spans if not TOKEN_RE.search(text[s[0]:s[1]])]
 
@@ -732,9 +843,9 @@ class Known(object):
                 forms.add(w.encode(enc, "replace").decode("latin-1"))
             self.forms += [(f, w) for f in sorted(forms)]
         self.anywhere = {}     # 足够独特：任意位置替换（前后不能紧挨字母数字）
-        self.literal = set()   # 配置目录里的弱口令 / 普通单词：只替换整个字符串字面量
+        self.literal = set()   # 配置目录里的弱口令：只替换整个字符串字面量，数组键名除外
 
-    def add(self, v, kind, strict):
+    def add(self, v, kind, mode):
         if kind not in ("PWD", "TOKEN", "KEY", "CRED"):
             return
         v = v.strip().strip("'\"")
@@ -749,9 +860,11 @@ class Known(object):
             if len(v) >= 8:
                 self._any(urllib.parse.quote(v, safe=""))
                 self._any(base64.b64encode(v.encode("utf-8", "replace")).decode())
-        elif strict and kind == "PWD" and (len(v) >= 10 or v.isdigit()):
-            self._any(v)  # 纯字母授权码、纯数字密码：来自配置目录的密码项，来源可靠
-        elif strict:
+        elif mode != "strict" or kind != "PWD" or v.lower() in COMMON:
+            return
+        elif re.fullmatch(r"[a-z]{10,}|[A-Z]{10,}|\d{8,}", v):
+            self._any(v)  # 纯字母授权码、较长的纯数字密码：来自配置目录的密码项，来源可靠
+        else:
             self.literal.add(v)
 
     def _any(self, v):
@@ -766,15 +879,17 @@ class Known(object):
                 yield i, i + len(form), "WORD"
                 i = text.find(form, i + len(form))
 
-    def find(self, text):
+    def find(self, text, mode):
         yield from self.find_words(text)
+        if mode == "skip":
+            return
         for v, regex in self.anywhere.items():
             if v in text:
                 for m in regex.finditer(text):
                     yield m.start(), m.end(), "PWD"
-        if self.literal:
+        if self.literal and mode != "third":
             for m in RE_LITERAL.finditer(text):
-                if m.group("v") in self.literal:
+                if m.group("v") in self.literal and not re.match(r"\s*(?:\]|=>)", text[m.end():m.end() + 8]):
                     yield m.start("v"), m.end("v"), "PWD"
 
 
@@ -792,23 +907,23 @@ class Sanitizer(object):
             text = text[:a] + "***" + text[b:]
         return text
 
-    def collect(self, text, ext, strict):
+    def collect(self, text, ext, mode):
         """登记原值；返回规则是否有命中。"""
-        spans = find_spans(text, ext, strict)
+        spans = find_spans(text, ext, mode)
         for a, b, k in spans:
             for x, y in split_lines(text, a, b):
-                self.known.add(text[x:y], k, strict)
+                self.known.add(text[x:y], k, mode)
         return bool(spans)
 
-    def clean(self, text, ext, strict, hit=True):
+    def clean(self, text, ext, mode, hit=True):
         """返回 (脱敏文本, {占位符: 原值}, {类型: 次数})。hit=False 表示规则已确认无命中，只需查已知原值。"""
         mapping, counts = {}, {}
-        if not hit and next(self.known.find(text), None) is None:
+        if not hit and next(self.known.find(text, mode), None) is None:
             return text, mapping, counts
         for _ in range(6):
-            spans = find_spans(text, ext, strict)
+            spans = find_spans(text, ext, mode)
             tokens = [m.span() for m in TOKEN_RE.finditer(text)]
-            spans += [s for s in self.known.find(text) if not any(s[0] < e and s[1] > t for t, e in tokens)]
+            spans += [s for s in self.known.find(text, mode) if not any(s[0] < e and s[1] > t for t, e in tokens)]
             pieces = [(x, y, k) for a, b, k in merge(spans) for x, y in split_lines(text, a, b)]
             if not pieces:
                 return text, mapping, counts
@@ -833,9 +948,10 @@ def check_cancel(cancel):
 class Project(object):
     """对源项目的一次只读扫描；导出和写回共用，保证两边得到同样的占位符。"""
 
-    def __init__(self, src, strict=(), exclude=(), cancel=None, progress=None, words=()):
+    def __init__(self, src, strict=(), exclude=(), cancel=None, progress=None, words=(), scope="all"):
         self.src = os.path.abspath(src)
-        self.strict = STRICT + tuple(strict)
+        self.strict = tuple(strict)
+        self.scope = scope
         self.exclude = EXCLUDE + tuple(exclude)
         self.cancel = cancel
         self.progress = progress or (lambda *a: None)
@@ -845,6 +961,14 @@ class Project(object):
         self.skipped = []
         self.files = []
         self._scan()
+
+    def mode(self, rel):
+        if match_any(rel, self.strict):  # 用户点名的优先，第三方库里的也算
+            return "strict"
+        third = match_any(rel, THIRD)
+        if not third and match_any(rel, STRICT):
+            return "strict"
+        return "skip" if self.scope == "conf" else "third" if third else "code"
 
     def _load(self, path):
         raw = read_bytes(path)
@@ -865,7 +989,7 @@ class Project(object):
             if next(self.san.known.find_words(rel), None):
                 self.skipped.append((rel, "路径含敏感词"))
                 continue
-            ext, strict = ext_of(rel), match_any(rel, self.strict)
+            ext, mode = ext_of(rel), self.mode(rel)
             try:
                 raw, why = self._load(path)
             except OSError:
@@ -874,21 +998,21 @@ class Project(object):
                 text, _ = decode(raw)
                 if TOKEN_RE.search(text):
                     raw, why = None, "已含占位符"
-                elif strict and not can_strict(ext):
+                elif mode == "strict" and not can_strict(ext):
                     raw, why = None, "配置目录中无法解析的格式"
             if raw is None:
                 self.skipped.append((rel, why))
                 continue
-            hit = self.san.collect(text, ext, strict)
-            self.files.append((rel, path, ext, strict, hit, digest(self.key, raw)))
+            hit = self.san.collect(text, ext, mode)
+            self.files.append((rel, path, ext, mode, hit, digest(self.key, raw)))
 
-    def clean(self, rel, path, ext, strict, hit, seen):
+    def clean(self, rel, path, ext, mode, hit, seen):
         """返回 (原始字节, 脱敏字节, {占位符字节: 原值字节}, 统计)。"""
         raw = read_bytes(path)
         if digest(self.key, raw) != seen:
             raise ToolError("扫描期间文件被修改，请重试：%s" % rel)
         text, enc = decode(raw)
-        out, mapping, counts = self.san.clean(text, ext, strict, hit)
+        out, mapping, counts = self.san.clean(text, ext, mode, hit)
         return raw, out.encode(enc), {t.encode(): v.encode(enc) for t, v in mapping.items()}, counts
 
 
@@ -899,7 +1023,7 @@ GUIDE = """# 说明
 这是脱敏后的代码副本，供代码分析与重构使用。
 
 - `__REDACTED_类型_编号__` 是占位符，代表被隐藏的真实值；编号相同表示值相同。请把它当作有效配置值看待，**原样保留**，不要改写、拆分，也不要挪到其他文件。
-- 配置文件只保留键名和结构。硬编码密钥属于已知问题，可以指出位置，不需要真实值。
+- 已脱敏的配置文件只保留键名和结构。硬编码密钥属于已知问题，可以指出位置，不需要真实值。
 - 行号与原文件一致。请保持文件原有编码（部分文件可能是 GBK）和换行符。
 - 下列内容未包含在副本中，不代表项目缺少它们。
 
@@ -960,19 +1084,21 @@ def verify_copy(root, proj):
             continue
         text, _ = decode(read_bytes(path))
         blank = TOKEN_RE.sub(lambda m: " " * len(m.group()), text)
-        for a, _, kind in find_spans(text, meta[rel][2], meta[rel][3]) + list(proj.san.known.find(blank)):
+        for a, _, kind in find_spans(text, meta[rel][2], meta[rel][3]) + list(proj.san.known.find(blank, meta[rel][3])):
             bad.append("%s:%d：%s" % (rel, text.count("\n", 0, a) + 1, kind))
     return bad
 
 
-def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress=None, words=()):
+def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress=None, words=(), scope="all"):
+    if scope not in dict(SCOPES):
+        raise ToolError("脱敏范围不正确")
     src, dst = os.path.abspath(os.path.expanduser(src)), os.path.abspath(os.path.expanduser(dst))
     check_paths(src, dst)
     if os.path.isdir(dst) and os.listdir(dst) and not discard:
         n = len(diff_copy(dst, load_state(dst)))
         if n:
             raise ToolError("副本里有 %d 个尚未写回的改动" % n)
-    proj = Project(src, strict, exclude, cancel, progress, words)
+    proj = Project(src, strict, exclude, cancel, progress, words, scope)
     if not proj.files:
         raise ToolError("没有可导出的文件")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -982,7 +1108,7 @@ def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress
         for i, item in enumerate(proj.files):
             check_cancel(cancel)
             proj.progress("脱敏", i + 1, len(proj.files))
-            rel, is_strict = item[0], item[3]
+            rel, is_strict = item[0], item[3] == "strict"
             raw, out, _, counts = proj.clean(*item)
             target = os.path.join(tmp, *rel.split("/"))
             os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -1021,7 +1147,7 @@ def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress
             if old:
                 os.rename(old, dst)
             raise ToolError("无法写入副本目录")
-        write_json(state_path(dst), {"src": src, "dst": dst, "strict": list(strict), "exclude": list(exclude),
+        write_json(state_path(dst), {"src": src, "dst": dst, "strict": list(strict), "exclude": list(exclude), "scope": scope,
                                      "time": int(datetime.datetime.now().timestamp()), "files": files,
                                      "words": [word_hash(proj.key, w) for w in proj.words],
                                      "written": prev.get("written", []) if prev.get("src") == src else []})
@@ -1096,7 +1222,7 @@ def plan(dst, cancel=None, progress=None, words=()):
     # 只用生成副本时的那些词，之后新增的词不影响已有副本写回
     words = [w for w in words if word_hash(key, w) in used]
     lost = len(used) - len(words)
-    proj = Project(src, state["strict"], state["exclude"], cancel, progress, words)
+    proj = Project(src, state["strict"], state["exclude"], cancel, progress, words, state.get("scope", "all"))
     meta = {f[0]: f for f in proj.files}
     for c in changes:
         check_cancel(cancel)
@@ -1204,7 +1330,7 @@ def apply_changes(state, changes):
 
 
 KIND_TEXT = {"PWD": "密码/密钥", "TOKEN": "令牌", "KEY": "密钥", "CRED": "账号密码", "HOST": "IP", "STR": "配置值",
-             "COMMENT": "注释", "NUM": "长数字", "WORD": "敏感词"}
+             "COMMENT": "注释", "NUM": "长数字", "PHONE": "手机号", "CARD": "银行卡号", "IDNO": "身份证号", "WORD": "敏感词"}
 
 
 def counts_text(counts):
@@ -1571,7 +1697,7 @@ def serve():
         elif op == "pending":
             out = pending(req["dst"])
         elif op == "export":
-            out = export(req["src"], req["dst"], req["strict"], req["exclude"], req["discard"], cancel, progress, words)
+            out = export(req["src"], req["dst"], req["strict"], req["exclude"], req["discard"], cancel, progress, words, req["scope"])
         elif op == "sync":
             out = sync_source(req["src"], req["url"], req["branch"], cancel, progress)
         elif op == "commit":
@@ -1774,15 +1900,15 @@ def any_pending(dst):
     return remote_call(server, {"op": "pending", "dst": path})
 
 
-def any_export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress=None):
+def any_export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress=None, scope="all"):
     words = load_words()
     if not is_remote(src) and not is_remote(dst):
-        return export(src, dst, strict, exclude, discard, cancel, progress, words)
+        return export(src, dst, strict, exclude, discard, cancel, progress, words, scope)
     if not (is_remote(src) and is_remote(dst)) or parse_loc(src)[0] != parse_loc(dst)[0]:
         raise ToolError("源项目和副本目录必须在同一台机器上")
     server, src_path = parse_loc(src)
     r = remote_call(server, {"op": "export", "src": src_path, "dst": parse_loc(dst)[1], "strict": list(strict),
-                             "exclude": list(exclude), "discard": discard, "words": words}, cancel, progress)
+                             "exclude": list(exclude), "discard": discard, "words": words, "scope": scope}, cancel, progress)
     r["dst"] = format_loc(server, r["dst"])
     return r
 
@@ -2098,11 +2224,17 @@ class App(object):
         self.btn_set = ttk.Button(side, text="设置…", command=self.edit_settings)
         for i, b in enumerate((self.btn_switch, self.btn_new, self.btn_set)):
             b.pack(side="left", padx=(px(8) if i else 0, 0))
-        for row, text, var in ((6, "追加严格脱敏：", self.var_strict), (7, "追加排除：", self.var_exclude)):
+        ttk.Label(form, text="脱敏范围：").grid(row=6, column=0, sticky="e", **pad)
+        self.var_scope = tk.StringVar(value="all")
+        box = ttk.Frame(form)
+        box.grid(row=6, column=1, columnspan=2, sticky="w", **pad)
+        for i, (k, text) in enumerate(SCOPES):
+            ttk.Radiobutton(box, text=text, value=k, variable=self.var_scope).pack(side="left", padx=(px(16) if i else 0, 0))
+        for row, text, var in ((7, "追加严格脱敏：", self.var_strict), (8, "追加排除：", self.var_exclude)):
             ttk.Label(form, text=text).grid(row=row, column=0, sticky="e", **pad)
             ttk.Entry(form, textvariable=var).grid(row=row, column=1, columnspan=2, sticky="we", **pad)
         bar = ttk.Frame(form)
-        bar.grid(row=8, column=0, columnspan=3, sticky="we", **pad)
+        bar.grid(row=9, column=0, columnspan=3, sticky="we", **pad)
         self.btn_sync = ttk.Button(bar, text="1 拉取源码", command=self.on_sync)
         self.btn_export = ttk.Button(bar, text="2 生成脱敏副本", command=self.on_export)
         self.btn_plan = ttk.Button(bar, text="3 检查改动", command=self.on_plan)
@@ -2201,6 +2333,7 @@ class App(object):
         """显示项目；不连接服务器。"""
         self.rec = rec
         self.show_dirs()
+        self.var_scope.set(rec.get("scope", "all") if rec else "all")
         self.var_strict.set(", ".join(rec["strict"]) if rec else "")
         self.var_exclude.set(", ".join(rec["exclude"]) if rec else "")
         self.report = []
@@ -2227,7 +2360,8 @@ class App(object):
 
     def save_record(self, **new):
         if self.rec:
-            self.rec.update(new, strict=split_names(self.var_strict.get()), exclude=split_names(self.var_exclude.get()))
+            self.rec.update(new, scope=self.var_scope.get(), strict=split_names(self.var_strict.get()),
+                            exclude=split_names(self.var_exclude.get()))
             save_flow(self.rec)
             self.show_dirs()
 
@@ -2671,13 +2805,14 @@ class App(object):
         from tkinter import messagebox
         src, dst = self.rec["src"], self.rec["dst"]
         strict, exclude = split_names(self.var_strict.get()), split_names(self.var_exclude.get())
+        scope = self.var_scope.get()
 
         def start(n):
             if n and not messagebox.askyesno(APP_TITLE, "副本里有 %d 个尚未写回的改动，确定丢弃？" % n,
                                              default="no", icon="warning", parent=self.root):
                 self.var_status.set("就绪")
                 return
-            self.run(lambda p: any_export(src, dst, strict, exclude, bool(n), self.cancel, p), self.exported)
+            self.run(lambda p: any_export(src, dst, strict, exclude, bool(n), self.cancel, p, scope), self.exported)
         self.run(lambda p: any_pending(dst), start)
 
     def exported(self, r):
@@ -2769,6 +2904,7 @@ def cli(argv):
     g.add_argument("--changes", metavar="副本目录", help="查看副本里的改动，不写入")
     g.add_argument("--apply", metavar="副本目录", help="还原密钥并写回源项目")
     g.add_argument("--set-words", metavar="清单文件", help="用文件内容（每行一个，- 为标准输入）替换本机敏感词清单")
+    ap.add_argument("--scope", choices=[k for k, _ in SCOPES], default="all", help="脱敏范围：all 全项目（第三方库除外），conf 仅配置目录")
     ap.add_argument("--strict", default="", help="追加严格脱敏的目录或文件，逗号分隔")
     ap.add_argument("--exclude", default="", help="追加排除的目录或文件，逗号分隔")
     ap.add_argument("--discard", action="store_true", help="丢弃副本里未写回的改动")
@@ -2787,7 +2923,7 @@ def cli(argv):
                 ap.error("--export 最多两个参数")
             src = a.export[0]
             r = any_export(src, a.export[1] if len(a.export) > 1 else any_default_dst(src), split_names(a.strict),
-                       split_names(a.exclude), a.discard)
+                       split_names(a.exclude), a.discard, scope=a.scope)
             for rel, how, counts in r["report"]:
                 print("[%s] %s  %s" % (how, rel, counts_text(counts)))
             for rel, why in sorted(r["skipped"]):
@@ -3031,6 +3167,82 @@ $pem = "%s";
             with open(os.path.join(dst, "link", "evil.php"), "w") as f:
                 f.write("x")
             ok("不经链接写到项目外", plan(dst)[1][0].error != "")
+
+        # 识别规则与脱敏范围
+        base = os.path.join(root, "work", "rule")
+
+        def put2(rel, text):
+            p = os.path.join(base, *rel.split("/"))
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(text.encode("utf-8"))
+        glue = """<?php
+$s = 'token=' . $token . '&no=' . $no; $w = "bidno_token='" . $x['bidno_token'] . "'";
+$u = URL . '?password=' . API_PASSWORD . '&r=' . $r; $d = "api_key: " . $this->apiKey . " secret_key: ";
+// ?userid=***&password=***&r=1
+$m = table('t', 'master'); $db['heimdall'] = $db['x']; $r->setex($key, 2592000, $v); $n = 123456;
+$pem = "-----BEGIN RSA %s KEY-----\\n" . implode("\\n", $a) . "\\n-----END RSA %s KEY-----";
+""" % ("PRIVATE", "PRIVATE")
+        put2("App/Glue.php", glue)
+        phone, card, idno = "138" + "12345678", "622202" + "0200112233440", "110105" + "19491231002X"
+        personal = [phone, "622202" + "0200112233446", idno]
+        put2("App/Old.php", "<?php\ndefine('PASS_WORD', 'nowPw_81');//'%s');\n$password = 'nowPw_82'; // 旧 %s\n"
+                            "$a = '%s'; // 电话%s\n$b = '%s'; $c = '%s'; $id = %s;\n" % (
+                                "oldpw!", "lastPw83", card, *personal, "1489833151000"))
+        put2("App/Hard.php", "<?php\n$password = 'hardPw_84'; $k = 'Cf#Shared-85'; $w = 'Rule-Word'; f('plainauth');\n")
+        put2("App/Conf/config.php", """<?php
+// 连接池类型
+return array(
+    'pool' => array('class' => 'Swoolefy\\Core\\Pool', 'DB_PWD' => 'Cf#Shared-85'), // 1 开启 0 关闭
+    'TOKEN_EXPIRE' => 2592000, 'SESSION_TIMEOUT' => '864000', 'WEAK_PASSWORD' => 'heimdall', 'NUM_PASSWORD' => 123456,
+    'REDIS_AUTH' => 'plainauth', 'SITE' => 'www.inner-site.test', 'DIR' => '/data/inner', 'db_key' => 'master',
+    // 密码
+    // qwertplain
+    'API_SECRET' => 'x8', // qwertplain
+    'A' => 1, // 见 wiki.inner-site.test
+);
+""")
+        third = "<?php\n$token = '!='; $password = 'libDemo_86'; $h = '10.9.8.7'; // demo\n"
+        put2("App/vendor/lib/config/config.php", third)
+        put2("composer.lock", '{"token": "%s"}\n' % hashlib.sha1(b"x").hexdigest())
+        put2("App/vendor/lib/Leak.php", "<?php\n$a = 'Cf#Shared-85'; $b = '%s'; $c = 'Rule-Word';\n%s\n" % (aws, pem))
+        out2 = os.path.join(root, "safe", "rule")
+
+        def text2(rel):
+            return get(out2, rel).decode("utf-8")
+        rule = ["Rule-Word"]
+        export(base, out2, words=rule)
+        ok("拼接、打码示例、常见单词和过期时间不当作密码", text2("App/Glue.php") == glue)
+        ok("配置里的弱口令在别处的字符串也替换", "plainauth" not in text2("App/Hard.php") + text2("App/Conf/config.php"))
+        o = text2("App/Old.php")
+        ok("行尾注释里的旧密码", not any(x in o for x in ("nowPw_81", "oldpw!", "nowPw_82", "lastPw83")))
+        ok("手机号、银行卡号、身份证号", not any(x in o for x in personal) and all("_%s_" % k in o for k in ("PHONE", "CARD", "IDNO")))
+        ok("校验位不符的卡号和时间戳保留", card in o and "1489833151000" in o)
+        c = text2("App/Conf/config.php")
+        ok("配置里保留类名、过期时间和说明性注释", all(x in c for x in (
+            "Core\\Pool", "2592000", "'864000'", "// 连接池类型", "// 1 开启 0 关闭")))
+        ok("配置里的密码、域名、路径和可疑注释仍替换", not any(x in c for x in (
+            "Cf#Shared", "heimdall", "123456", "inner-site", "/data/inner", "qwertplain", "'x8'")))
+        ok("第三方库不套用字段名和配置规则", text2("App/vendor/lib/config/config.php") == third and "REDACTED" not in text2("composer.lock"))
+        v = text2("App/vendor/lib/Leak.php")
+        ok("第三方库仍查已知密码、固定格式密钥和敏感词", not any(x in v for x in ("Cf#Shared", aws, "q9fakeline2", "Rule-Word")))
+        export(base, out2, strict=["App/vendor/lib/config"], words=rule)
+        ok("点名的第三方目录按严格脱敏", "libDemo_86" not in text2("App/vendor/lib/config/config.php"))
+        export(base, out2, words=rule, scope="conf")
+        h = text2("App/Hard.php")
+        ok("仅 Conf 目录：其他文件只换敏感词", "hardPw_84" in h and "Cf#Shared-85" in h and "Rule-Word" not in h
+           and "Cf#Shared" not in text2("App/Conf/config.php") and aws in text2("App/vendor/lib/Leak.php"))
+        for rel, a, b in (("App/Hard.php", "$k =", "$k2 ="), ("App/Conf/config.php", "'A' => 1", "'A' => 2")):
+            t = text2(rel)
+            with open(os.path.join(out2, *rel.split("/")), "wb") as f:
+                f.write(t.replace(a, b).encode("utf-8"))
+        state, ch = plan(out2, words=rule)
+        ok("写回沿用副本的脱敏范围", state["scope"] == "conf" and len(ch) == 2 and not any(x.error for x in ch))
+        apply_changes(state, ch)
+        with open(os.path.join(base, "App", "Conf", "config.php"), encoding="utf-8") as f:
+            t = f.read()
+        ok("仅 Conf 目录：写回还原", "'A' => 2" in t and "Cf#Shared-85" in t and "REDACTED" not in t)
+        ok("脱敏范围不正确时拒绝", raises(lambda: export(base, out2, scope="x"), "范围"))
 
         # 敏感词
         words = ["锦绣山河", "Acme/Corp", "it's-me", "zed", "Unused-Word"]
