@@ -345,9 +345,10 @@ def split_names(text):
 
 # ---------------------------------------------------------------- 文件遍历
 
-def split_binary(skipped):
-    """图片等二进制文件只计数，不逐条列出；代码类型的文件读成二进制属于异常，仍然列出。返回 (要列出的, 二进制个数)。"""
-    shown = sorted((rel, why) for rel, why in skipped if why != "二进制" or ext_of(rel) in TYPE_OF)
+def split_skipped(skipped):
+    """按规则排除的和图片等二进制只计数；文件过大、无法读取、代码文件读成二进制等异常才列出。返回 (要列出的, 只计数的个数)。"""
+    shown = sorted((rel, why) for rel, why in skipped
+                   if why != "排除" and (why != "二进制" or ext_of(rel) in TYPE_OF))
     return shown, len(skipped) - len(shown)
 
 
@@ -2918,14 +2919,14 @@ class App(object):
 
     def exported(self, r):
         self.report = [(rel, how, counts_text(c)) for rel, how, c in r["report"]]
-        shown, binary = split_binary(r["skipped"])
+        shown, hidden = split_skipped(r["skipped"])
         self.report += [(rel, "未包含", why) for rel, why in shown]
         self.fill_report()
         self.set_changes(None, [])
         self.save_record(dst=r["dst"])
         self.nb.select(0)
         self.var_status.set("已生成 %d 个文件，复查通过%s%s%s" % (
-            r["files"], words_text(r), "；%d 个二进制文件未包含" % binary if binary else "",
+            r["files"], words_text(r), "；另有 %d 项排除或二进制文件未包含" % hidden if hidden else "",
             "" if r["git"] else "；未能建立 git 基线"))
 
     def fill_report(self):
@@ -3268,8 +3269,8 @@ $pem = "%s";
             print("SKIP 链接（无权限创建）")
         else:
             r = export(src, dst, discard=True)
-            ok("二进制只计数不列出", split_binary([["b.png", "二进制"], ["a.php", "二进制"], ["c.key", "排除"]])
-               == ([("a.php", "二进制"), ("c.key", "排除")], 1))
+            ok("排除和二进制只计数不列出", split_skipped([["b.png", "二进制"], ["a.php", "二进制"], ["c.key", "排除"], ["d.txt", "文件过大"]])
+               == ([("a.php", "二进制"), ("d.txt", "文件过大")], 2))
             ok("不跟随链接", ("link", "链接") in r["skipped"] and not os.path.exists(os.path.join(dst, "link")))
             os.makedirs(os.path.join(dst, "link"))
             with open(os.path.join(dst, "link", "evil.php"), "w") as f:
