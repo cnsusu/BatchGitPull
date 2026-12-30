@@ -1166,6 +1166,8 @@ def diff_copy(dst, state):
     """副本相对导出时的改动：[(相对路径, 新增/修改/删除)]。"""
     if not state:
         raise ToolError("没有这个副本的记录，请重新生成")
+    if not os.path.isdir(dst):
+        return []  # 副本已删除，不能当成删除了全部文件
     key, files, seen, out = local_key(), state["files"], set(), []
     for rel, path in walk(dst, EXCLUDE + tuple(state["exclude"])):
         if rel == GUIDE_NAME:
@@ -1346,6 +1348,28 @@ def pending(dst):
     dst = os.path.abspath(os.path.expanduser(dst))
     state = load_state(dst)
     return len(diff_copy(dst, state)) if state and os.path.isdir(dst) and os.listdir(dst) else 0
+
+
+def delete_copy(dst, seen):
+    """删除副本目录。seen 是用户确认时看到的未写回改动数，之后又有变化就不删。副本记录保留，已写回未提交的文件仍可提交。"""
+    dst = os.path.abspath(os.path.expanduser(dst))
+    if not os.path.lexists(dst):
+        raise ToolError("副本不存在")
+    state = load_state(dst)
+    if not state or os.path.islink(dst) or not os.path.isfile(os.path.join(dst, GUIDE_NAME)):
+        raise ToolError("该目录不是本工具生成的副本，未删除")
+    if len(diff_copy(dst, state)) != seen:
+        raise ToolError("副本里的改动有变化，未删除，请重试")
+    tmp = tempfile.mkdtemp(prefix=os.path.basename(dst) + ".deleting-", dir=os.path.dirname(dst))
+    try:
+        os.rename(dst, os.path.join(tmp, "copy"))  # 先整体移走，占用时不会只删掉一半
+    except OSError:
+        os.rmdir(tmp)
+        raise ToolError("副本目录正被占用或没有权限，未删除")
+    try:
+        rmtree(tmp)
+    except OSError:
+        raise ToolError("副本已移走，但有文件无法删除，请手动删除：" + tmp)
 
 
 def internal_error(e):
@@ -1696,6 +1720,8 @@ def serve():
             out = list_dirs(req["path"])
         elif op == "pending":
             out = pending(req["dst"])
+        elif op == "delete":
+            out = delete_copy(req["dst"], req["seen"])
         elif op == "export":
             out = export(req["src"], req["dst"], req["strict"], req["exclude"], req["discard"], cancel, progress, words, req["scope"])
         elif op == "sync":
@@ -1898,6 +1924,13 @@ def any_pending(dst):
         return pending(dst)
     server, path = parse_loc(dst)
     return remote_call(server, {"op": "pending", "dst": path})
+
+
+def any_delete(dst, seen):
+    if not is_remote(dst):
+        return delete_copy(dst, seen)
+    server, path = parse_loc(dst)
+    return remote_call(server, {"op": "delete", "dst": path, "seen": seen})
 
 
 def any_export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress=None, scope="all"):
@@ -2245,6 +2278,8 @@ class App(object):
             b.pack(side="left", padx=(px(8) if i else 0, 0))
         self.btn_copy = ttk.Button(bar, text="复制脱敏路径", command=self.copy_dst)
         self.btn_copy.pack(side="right")
+        self.btn_delete = ttk.Button(bar, text="删除副本", command=self.on_delete)
+        self.btn_delete.pack(side="right", padx=(0, px(8)))
         ttk.Button(bar, text="敏感词…", command=self.edit_words).pack(side="right", padx=(0, px(8)))
 
         pf = ttk.Frame(root)
@@ -2677,7 +2712,8 @@ class App(object):
     def set_buttons(self):
         for b in (self.btn_switch, self.btn_new, self.btn_set):
             b.configure(state="disabled" if self.busy else "normal")
-        for b in (self.btn_sync, self.btn_export, self.btn_plan, self.btn_commit, self.btn_pull, self.btn_apply, self.btn_copy):
+        for b in (self.btn_sync, self.btn_export, self.btn_plan, self.btn_commit, self.btn_pull, self.btn_apply, self.btn_copy,
+                  self.btn_delete):
             b.configure(state="disabled" if self.busy or not self.rec else "normal")
         self.btn_stop.configure(state="normal" if self.busy else "disabled")
 
@@ -2814,6 +2850,26 @@ class App(object):
                 return
             self.run(lambda p: any_export(src, dst, strict, exclude, bool(n), self.cancel, p, scope), self.exported)
         self.run(lambda p: any_pending(dst), start)
+
+    def on_delete(self):
+        from tkinter import messagebox
+        dst = self.rec["dst"]
+
+        def ask(n):
+            text = "确定删除副本？\n\n%s" % self.remote_dirs(self.rec)["dst"]
+            if n:
+                text += "\n\n有 %d 个尚未写回的改动会一起删除。" % n
+            if messagebox.askyesno(APP_TITLE, text, default="no", icon="warning", parent=self.root):
+                self.run(lambda p: any_delete(dst, n), deleted)
+            else:
+                self.var_status.set("就绪")
+
+        def deleted(_):
+            self.report = []
+            self.fill_report()
+            self.set_changes(None, [])
+            self.var_status.set("已删除副本")
+        self.run(lambda p: any_pending(dst), ask)
 
     def exported(self, r):
         self.report = [(rel, how, counts_text(c)) for rel, how, c in r["report"]]
@@ -3293,6 +3349,16 @@ return array(
                 any_apply(state, [c for c in ch if c.rel == "Word.php"])
             ok(tag + "写回还原敏感词", get(src, "Word.php") == word_raw.replace(b"'abc'", b"'xyz'"))
             put("Word.php", word_raw)
+            n, before, written = any_pending(d_loc), snapshot(), any_plan(d_loc)[0]
+            ok(tag + "确认后又有改动时不删副本", raises(lambda: any_delete(d_loc, n + 1), "有变化") and os.path.isdir(folder))
+            any_delete(d_loc, n)
+            ok(tag + "删除副本，不影响源项目", not os.path.exists(folder) and snapshot() == before
+               and not any(".deleting-" in x for x in os.listdir(os.path.dirname(folder))))
+            ok(tag + "副本删除后不当成删除全部文件", any_plan(d_loc) == (written, []) and any_pending(d_loc) == 0)
+            ok(tag + "副本不存在时提示", raises(lambda: any_delete(d_loc, 0), "不存在"))
+            any_export(s_loc, d_loc)
+            ok(tag + "删除后可重新生成", os.path.isfile(os.path.join(folder, GUIDE_NAME)))
+        ok("不删除无关目录", raises(lambda: delete_copy(other, 0), "不是本工具") and os.path.exists(os.path.join(other, "keep.txt")))
         flow("", src, dst, dst)
         with open(state_path(dst), "rb") as f:
             st = f.read()
