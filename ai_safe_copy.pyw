@@ -22,7 +22,7 @@ AiSafeCopy —— 给 AI 分析 / 重构用的「脱敏代码副本」生成与�
   6. 自定义敏感词只存本机，出现在任何位置都强制替换；
   7. 服务器目录：把本脚本经 ssh 标准输入交给服务器的 python3（3.6+）在内存中运行，不安装任何文件。
      脱敏、还原、写回都在服务器上完成，传回本机的只有统计和脱敏后的比对，原值不离开服务器；
-  8. 选了本地目录时走完整流程：按其仓库和分支克隆源码 → 脱敏 → 写回并提交、合并、推送 → 更新本地。
+  8. 界面走完整流程，源码和脱敏目录都在服务器上：按其仓库和分支克隆源码 → 脱敏 → 写回并提交、合并、推送 → 更新本地。
      不强推、不切换分支、不丢弃修改；冲突停在合并状态，由人处理。
 
 本机只依赖 Python 3.10+ 标准库；在服务器上运行的部分须兼容 3.6。只做脱敏时没有 git 也能用。
@@ -37,6 +37,7 @@ import hmac
 import json
 import math
 import os
+import posixpath
 import queue
 import re
 import secrets
@@ -52,6 +53,7 @@ import time
 import urllib.parse
 
 APP_TITLE = "AI 安全副本"
+DEFAULT_ORIGIN, DEFAULT_SAFE = "/srv/code-origin", "/srv/code-safe"
 GUIDE_NAME = "AI_SAFE_COPY.md"
 MAX_TEXT = 2 * 1024 * 1024
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -150,36 +152,6 @@ def load_state(dst):
         return None
 
 
-def list_states():
-    d = os.path.join(home_dir(), "projects")
-    out = []
-    for n in os.listdir(d) if os.path.isdir(d) else ():
-        if n.endswith(".json"):
-            try:
-                with open(os.path.join(d, n), encoding="utf-8") as f:
-                    out.append(json.load(f))
-            except (OSError, ValueError):
-                pass
-    return sorted(out + load_remotes(), key=lambda s: s.get("time", 0), reverse=True)
-
-
-def remotes_path():
-    return os.path.join(home_dir(), "remotes.json")
-
-
-def load_remotes():
-    """服务器项目的本机记录：只有位置和选项。"""
-    try:
-        with open(remotes_path(), encoding="utf-8") as f:
-            return [x for x in json.load(f) if isinstance(x, dict) and {"src", "dst", "strict", "exclude"} <= set(x)]
-    except (OSError, ValueError, TypeError):
-        return []
-
-
-def save_remote(rec):
-    write_json(remotes_path(), [rec] + [x for x in load_remotes() if x["dst"] != rec["dst"]][:49])
-
-
 FLOW_KEYS = ("local", "url", "branch", "src", "dst", "strict", "exclude")
 
 
@@ -202,20 +174,73 @@ def save_flow(rec):
 
 
 def remove_record(rec):
-    """只移除本机记录，不动任何项目文件。本机副本的记录是写回依据，不能移除。"""
-    flows, remotes = load_flows(), load_remotes()
-    write_json(flows_path(), [x for x in flows if not rec.get("local") or norm(x["local"]) != norm(rec["local"])])
-    write_json(remotes_path(), [x for x in remotes if x["dst"] != rec["dst"]])
+    """只移除本机记录，不动任何项目文件。"""
+    write_json(flows_path(), [x for x in load_flows() if norm(x["local"]) != norm(rec["local"])])
 
 
 def list_records():
-    """[(显示名, 记录)]，最近使用的在前；没有本地目录的是只做脱敏的项目。"""
-    flows = load_flows()
-    used = {x["dst"] for x in flows}
-    recs = flows + [dict(x, local="", url="", branch="") for x in list_states() if x["dst"] not in used]
+    """[(显示名, 记录)]，最近使用的在前；源码和脱敏目录都须在服务器上。"""
+    recs = [x for x in load_flows() if x["local"] and is_remote(x["src"]) and is_remote(x["dst"])]
     recs.sort(key=lambda x: x.get("time", 0), reverse=True)
-    names = [base_name(x["local"] or x["src"]) for x in recs]
-    return [(n if names.count(n) == 1 else "%s（%s）" % (n, x["local"] or x["src"]), x) for n, x in zip(names, recs)]
+    names = [base_name(x["local"]) for x in recs]
+    return [(n if names.count(n) == 1 else "%s（%s）" % (n, x["local"]), x) for n, x in zip(names, recs)]
+
+
+def settings_path():
+    return os.path.join(home_dir(), "settings.json")
+
+
+def load_settings():
+    """全局目录：{"server": (账号, IP, 端口), "origin": 原始代码目录, "safe": 安全副本目录}；未设置返回 None。"""
+    try:
+        with open(settings_path(), encoding="utf-8") as f:
+            x = json.load(f)
+        (server, origin), (other, safe) = parse_loc(x["origin"]), parse_loc(x["safe"])
+        return {"server": server, "origin": origin, "safe": safe} if server == other else None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ToolError):
+        return None
+
+
+def save_settings(server, origin, safe):
+    dirs = []
+    for name, path in (("原始代码目录", origin), ("安全副本目录", safe)):
+        path = "/" + posixpath.normpath(path.strip()).strip("/") if path.strip()[:1] == "/" else ""
+        if path in ("", "/"):
+            raise ToolError("%s须是以 / 开头的服务器目录，且不能是根目录" % name)
+        dirs.append(format_loc(server, path))
+        parse_loc(dirs[-1])
+    if overlap(*dirs):
+        raise ToolError("两个目录不能相同或互相包含")
+    write_json(settings_path(), {"origin": dirs[0], "safe": dirs[1]})
+
+
+def overlap(a, b):
+    """两个服务器目录相同或互相包含。"""
+    (sa, pa), (sb, pb) = parse_loc(a), parse_loc(b)
+    pa, pb = pa.rstrip("/") + "/", pb.rstrip("/") + "/"
+    return sa[1] == sb[1] and (pa.startswith(pb) or pb.startswith(pa))
+
+
+def project_dir(settings, key, name):
+    """全局目录下的项目目录，只允许一级名称。"""
+    name = name.strip()
+    if name in ("", ".", "..") or re.search(r"[/\\\0-\x1f]", name):
+        raise ToolError("目录名称不能为空，也不能包含斜杠")
+    return format_loc(settings["server"], settings[key].rstrip("/") + "/" + name)
+
+
+def create_project(settings, info, src_name, dst_name):
+    """按全局目录建立项目记录；不连接服务器。"""
+    rec = {"local": info["local"], "url": info["url"], "branch": info["branch"], "strict": [], "exclude": [],
+           "src": project_dir(settings, "origin", src_name), "dst": project_dir(settings, "safe", dst_name)}
+    for name, x in list_records():
+        if norm(x["local"]) == norm(rec["local"]):
+            raise ToolError("该本地目录已有项目「%s」" % name)
+        for new in (rec["src"], rec["dst"]):
+            if overlap(new, x["src"]) or overlap(new, x["dst"]):
+                raise ToolError("目录 %s 已用于项目「%s」" % (parse_loc(new)[1], name))
+    save_flow(rec)
+    return rec
 
 
 def base_name(path):
@@ -1517,7 +1542,7 @@ def list_dirs(path):
         names = sorted(e.name for e in os.scandir(path) if e.is_dir())
     except OSError as e:
         raise ToolError("无法打开目录：%s" % (e.strerror or "未知错误"))
-    return {"path": path, "dirs": names[:2000], "own": os.path.exists(os.path.join(path, ".git"))}
+    return {"path": path, "dirs": names[:2000]}
 
 
 def serve():
@@ -1759,8 +1784,6 @@ def any_export(src, dst, strict=(), exclude=(), discard=False, cancel=None, prog
     r = remote_call(server, {"op": "export", "src": src_path, "dst": parse_loc(dst)[1], "strict": list(strict),
                              "exclude": list(exclude), "discard": discard, "words": words}, cancel, progress)
     r["dst"] = format_loc(server, r["dst"])
-    save_remote({"src": src.strip(), "dst": r["dst"], "strict": list(strict), "exclude": list(exclude),
-                 "time": int(datetime.datetime.now().timestamp())})
     return r
 
 
@@ -2061,37 +2084,25 @@ class App(object):
         form = ttk.LabelFrame(root, text="项目")
         form.pack(fill="x", **outer)
         form.columnconfigure(1, weight=1)
-        self.var_src, self.var_dst = tk.StringVar(), tk.StringVar()
+        self.rec, self.shown = None, {}
         self.var_strict, self.var_exclude = tk.StringVar(), tk.StringVar()
-        self.var_local, self.var_repo = tk.StringVar(), tk.StringVar()
-        self.info, self.own = {}, set()
-
-        def label(row, text):
+        for row, (key, text) in enumerate((("name", "项目："), ("local", "本地目录："), ("repo", "仓库："), ("server", "服务器："),
+                                           ("src", "源码目录："), ("dst", "脱敏目录："))):
             ttk.Label(form, text=text).grid(row=row, column=0, sticky="e", **pad)
-        label(0, "项目：")
-        self.cb_rec = ttk.Combobox(form, state="readonly")
-        self.cb_rec.grid(row=0, column=1, sticky="we", **pad)
-        self.cb_rec.bind("<<ComboboxSelected>>", self.on_record)
-        ttk.Button(form, text="新建", command=self.new_record).grid(row=0, column=2, **pad)
-        ttk.Button(form, text="移除", command=self.drop_record).grid(row=0, column=3, **pad)
-        label(1, "本地目录：")
-        ttk.Entry(form, textvariable=self.var_local, state="readonly").grid(row=1, column=1, sticky="we", **pad)
-        ttk.Button(form, text="浏览…", command=self.browse_local).grid(row=1, column=2, **pad)
-        ttk.Label(form, textvariable=self.var_repo).grid(row=2, column=1, columnspan=3, sticky="w", **pad)
-        label(3, "源码目录：")
-        ttk.Entry(form, textvariable=self.var_src).grid(row=3, column=1, sticky="we", **pad)
-        ttk.Button(form, text="浏览…", command=self.browse_src).grid(row=3, column=2, **pad)
-        ttk.Button(form, text="服务器…", command=lambda: self.browse_remote(self.var_src)).grid(row=3, column=3, **pad)
-        label(4, "脱敏目录：")
-        ttk.Entry(form, textvariable=self.var_dst).grid(row=4, column=1, sticky="we", **pad)
-        ttk.Button(form, text="浏览…", command=self.browse_dst).grid(row=4, column=2, **pad)
-        ttk.Button(form, text="服务器…", command=lambda: self.browse_remote(self.var_dst)).grid(row=4, column=3, **pad)
-        label(5, "追加严格脱敏：")
-        ttk.Entry(form, textvariable=self.var_strict).grid(row=5, column=1, columnspan=3, sticky="we", **pad)
-        label(6, "追加排除：")
-        ttk.Entry(form, textvariable=self.var_exclude).grid(row=6, column=1, columnspan=3, sticky="we", **pad)
+            self.shown[key] = tk.StringVar()
+            ttk.Label(form, textvariable=self.shown[key]).grid(row=row, column=1, sticky="we", **pad)
+        side = ttk.Frame(form)
+        side.grid(row=0, column=2, rowspan=2, sticky="ne", **pad)
+        self.btn_switch = ttk.Button(side, text="切换…", command=self.switch_project)
+        self.btn_new = ttk.Button(side, text="新建项目…", command=self.new_project)
+        self.btn_set = ttk.Button(side, text="设置…", command=self.edit_settings)
+        for i, b in enumerate((self.btn_switch, self.btn_new, self.btn_set)):
+            b.pack(side="left", padx=(px(8) if i else 0, 0))
+        for row, text, var in ((6, "追加严格脱敏：", self.var_strict), (7, "追加排除：", self.var_exclude)):
+            ttk.Label(form, text=text).grid(row=row, column=0, sticky="e", **pad)
+            ttk.Entry(form, textvariable=var).grid(row=row, column=1, columnspan=2, sticky="we", **pad)
         bar = ttk.Frame(form)
-        bar.grid(row=7, column=0, columnspan=4, sticky="we", **pad)
+        bar.grid(row=8, column=0, columnspan=3, sticky="we", **pad)
         self.btn_sync = ttk.Button(bar, text="1 拉取源码", command=self.on_sync)
         self.btn_export = ttk.Button(bar, text="2 生成脱敏副本", command=self.on_export)
         self.btn_plan = ttk.Button(bar, text="3 检查改动", command=self.on_plan)
@@ -2100,8 +2111,8 @@ class App(object):
         self.btn_stop = ttk.Button(bar, text="停止", command=self.cancel.set, state="disabled")
         for i, b in enumerate((self.btn_sync, self.btn_export, self.btn_plan, self.btn_commit, self.btn_pull, self.btn_stop)):
             b.pack(side="left", padx=(px(8) if i else 0, 0))
-        ttk.Button(bar, text="复制脱敏路径", command=self.copy_dst).pack(side="right")
-        ttk.Button(bar, text="打开脱敏目录", command=self.open_dst).pack(side="right", padx=(0, px(8)))
+        self.btn_copy = ttk.Button(bar, text="复制脱敏路径", command=self.copy_dst)
+        self.btn_copy.pack(side="right")
         ttk.Button(bar, text="敏感词…", command=self.edit_words).pack(side="right", padx=(0, px(8)))
 
         pf = ttk.Frame(root)
@@ -2151,8 +2162,7 @@ class App(object):
         self.txt.tag_configure("del", foreground="#cf222e")
         self.txt.tag_configure("pos", foreground="#0969da")
 
-        self.load_records()
-        self.set_buttons()
+        self.show_project(next((x for _, x in list_records()), None))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(80, self.poll)
 
@@ -2186,161 +2196,229 @@ class App(object):
         tree.pack(fill="both", expand=True)
         return tree
 
-    # -- 项目记录
-    def load_records(self, keep=False):
-        """keep=True：只刷新下拉列表并指向当前项目，不改动已填内容。"""
-        self.records = list_records()
-        self.cb_rec["values"] = [n for n, _ in self.records]
-        if keep:
-            for i, (_, x) in enumerate(self.records):
-                if x["dst"] == self.var_dst.get() and x["local"] == self.var_local.get():
-                    self.cb_rec.current(i)
-                    return
-            self.cb_rec.set("")
-        elif self.records:
-            self.cb_rec.current(0)
-            self.on_record()
-
-    def on_record(self, _=None):
-        if self.busy:
-            return
-        rec = self.records[self.cb_rec.current()][1]
-        self.fill(rec)
-        self.var_status.set("就绪")
-
-    def fill(self, rec):
-        self.info = {k: rec.get(k, "") for k in ("local", "url", "branch")}
-        self.var_local.set(rec.get("local", ""))
-        self.show_repo()
-        self.var_src.set(rec.get("src", ""))
-        self.var_dst.set(rec.get("dst", ""))
-        self.var_strict.set(", ".join(rec.get("strict", ())))
-        self.var_exclude.set(", ".join(rec.get("exclude", ())))
+    # -- 项目
+    def show_project(self, rec):
+        """显示项目；不连接服务器。"""
+        self.rec = rec
+        self.show_dirs()
+        self.var_strict.set(", ".join(rec["strict"]) if rec else "")
+        self.var_exclude.set(", ".join(rec["exclude"]) if rec else "")
         self.report = []
         self.fill_report()
         self.set_changes(None, [])
         self.set_buttons()
+        self.var_status.set("就绪")
 
-    def show_repo(self):
-        self.var_repo.set("%s    %s" % (self.info["url"], self.info["branch"]) if self.info.get("url") else "")
+    def show_dirs(self):
+        rec, v = self.rec, dict.fromkeys(self.shown, "")
+        if rec:
+            v.update(name=base_name(rec["local"]), local=rec["local"], repo="%s    %s" % (rec["url"], rec["branch"]),
+                     **self.remote_dirs(rec))
+        for k, var in self.shown.items():
+            var.set(v[k])
 
-    def new_record(self):
-        if not self.busy:
-            self.cb_rec.set("")
-            self.fill({})
+    @staticmethod
+    def remote_dirs(rec):
+        try:
+            (server, src), (_, dst) = parse_loc(rec["src"]), parse_loc(rec["dst"])
+            return {"server": "%s@%s:%d" % server, "src": src, "dst": dst}
+        except ToolError:
+            return {"server": "", "src": rec["src"], "dst": rec["dst"]}
 
-    def drop_record(self):
-        from tkinter import messagebox
-        i = self.cb_rec.current()
-        if self.busy or i < 0:
-            return
-        name, rec = self.records[i]
-        if not rec["local"] and not is_remote(rec["dst"]):
-            self.var_status.set("本机副本的记录用于写回，不能移除")
-        elif messagebox.askyesno(APP_TITLE, "移除记录「%s」？不会删除任何项目文件。" % name, parent=self.root):
-            remove_record(rec)
-            self.cb_rec.set("")
-            self.fill({})
-            self.load_records()
+    def save_record(self, **new):
+        if self.rec:
+            self.rec.update(new, strict=split_names(self.var_strict.get()), exclude=split_names(self.var_exclude.get()))
+            save_flow(self.rec)
+            self.show_dirs()
 
-    def save_record(self):
-        """有本地目录的项目按项目记录保存；其余沿用副本自己的记录。"""
-        if self.var_local.get() and self.var_src.get().strip() and self.var_dst.get().strip():
-            save_flow({"local": self.var_local.get(), "url": self.info.get("url", ""), "branch": self.info.get("branch", ""),
-                       "src": self.var_src.get().strip(), "dst": self.var_dst.get().strip(),
-                       "strict": split_names(self.var_strict.get()), "exclude": split_names(self.var_exclude.get())})
-        self.load_records(True)
-
-    def browse_local(self):
-        from tkinter import filedialog
-        if self.busy:
-            return
-        d = filedialog.askdirectory(parent=self.root, title="选择本地目录")
-        if d:
-            self.run(lambda p: local_info(os.path.normpath(d)), self.local_chosen)
-
-    def local_chosen(self, info):
-        for i, (_, x) in enumerate(self.records):
-            if x["local"] and norm(x["local"]) == norm(info["local"]):  # 做过的项目直接打开原记录
-                self.cb_rec.current(i)
-                self.fill(x)
-                break
-        else:
-            self.cb_rec.set("")
-            flows = load_flows()
-            name = base_name(info["local"])
-
-            def beside(key):
-                """沿用上一个项目的上级目录；重名时加序号。"""
-                base = re.sub(r"[/\\][^/\\]*$", "", flows[0][key]) + ("/" if is_remote(flows[0][key]) else os.sep)
-                used, n = {x[key] for x in flows}, 1
-                while base + name + ("-%d" % n if n > 1 else "") in used:
-                    n += 1
-                return base + name + ("-%d" % n if n > 1 else "")
-            self.fill({"local": info["local"], "src": beside("src") if flows else "", "dst": beside("dst") if flows else ""})
-        self.use_info(info)
-        self.set_buttons()
-        self.var_status.set(self.local_note(info) or "就绪")
-
-    def use_info(self, info):
-        self.info = info
-        self.show_repo()
+    def open_project(self, rec):
+        self.save_record()  # 保留上一个项目填写的选项
+        save_flow(rec)
+        self.show_project(rec)
 
     @staticmethod
     def local_note(info):
         parts = ["%d 个未提交的改动" % info["dirty"]] * bool(info["dirty"]) + ["%d 个未推送的提交" % info["ahead"]] * bool(info["ahead"])
         return "本地有 %s，不在服务器源码中" % "、".join(parts) if parts else ""
 
-    def picked_dir(self, var, d):
-        """填入选中的目录；有本地项目时在其下用项目名建目录。"""
-        name = base_name(self.var_local.get()) if self.var_local.get() else ""
-        if name and base_name(d) != name and d not in self.own:
-            d = d.rstrip("/\\") + ("/" if is_remote(d) else os.sep) + name
-        var.set(d)
-        if var is self.var_src and (not self.var_dst.get().strip() or not name):
-            self.var_dst.set(any_default_dst(d))
+    def switch_project(self):
+        from tkinter import messagebox
+        ttk, px = self.ttk, self.px
+        if self.busy:
+            return
+        win = self.popup("切换项目", 1020, 420)
+        bar = ttk.Frame(win)
+        bar.pack(side="bottom", fill="x", padx=self.gap, pady=self.gap)
+        body = ttk.Frame(win)
+        body.pack(fill="both", expand=True, padx=self.gap, pady=(self.gap, 0))
+        tree = self.table(body, (("name", "项目", 140), ("local", "本地目录", 250), ("server", "服务器", 170),
+                                 ("src", "源码目录", 205), ("dst", "脱敏目录", 205)), "browse")
+        records = {}
 
-    def browse_src(self):
-        self.browse_dir(self.var_src, "选择源码目录")
+        def load():
+            tree.delete(*tree.get_children())
+            records.clear()
+            for i, (name, x) in enumerate(list_records()):
+                d = self.remote_dirs(x)
+                records[str(i)] = name, x
+                tree.insert("", "end", iid=str(i), values=(name, x["local"], d["server"], d["src"], d["dst"]))
+                if self.rec and norm(x["local"]) == norm(self.rec["local"]):
+                    tree.selection_set(str(i))
+            if records and not tree.selection():
+                tree.selection_set("0")
+            state()
 
-    def browse_dst(self):
-        self.browse_dir(self.var_dst, "选择脱敏目录")
+        def state(_=None):
+            for b in (go, drop):
+                b.configure(state="normal" if tree.selection() else "disabled")
 
-    def browse_dir(self, var, title):
+        def switch(_=None):
+            if tree.selection():
+                rec = records[tree.selection()[0]][1]
+                win.destroy()
+                if not self.rec or norm(rec["local"]) != norm(self.rec["local"]):
+                    self.open_project(rec)
+
+        def remove():
+            name, rec = records[tree.selection()[0]]
+            if messagebox.askyesno(APP_TITLE, "移除项目「%s」？不会删除任何文件。" % name, parent=win):
+                remove_record(rec)
+                if self.rec and norm(rec["local"]) == norm(self.rec["local"]):
+                    self.show_project(None)
+                load()
+        go = ttk.Button(bar, text="切换", style="Primary.TButton", command=switch)
+        go.pack(side="right")
+        ttk.Button(bar, text="取消", command=win.destroy).pack(side="right", padx=(0, px(8)))
+        drop = ttk.Button(bar, text="移除", command=remove)
+        drop.pack(side="left")
+        tree.bind("<<TreeviewSelect>>", state)
+        tree.bind("<Double-Button-1>", lambda e: switch() if tree.identify_row(e.y) else None)
+        tree.bind("<Return>", switch)
+        load()
+        win.grab_set()
+        tree.focus_set()
+
+    def new_project(self):
         from tkinter import filedialog
-        d = filedialog.askdirectory(parent=self.root, title=title)
-        if d:
-            d = os.path.normpath(d)
-            if os.path.exists(os.path.join(d, ".git")):
-                self.own.add(d)
-            self.picked_dir(var, d)
+        tk, ttk, px = self.tk, self.ttk, self.px
+        if self.busy:
+            return
+        conf = load_settings()
+        if not conf:
+            self.edit_settings(self.new_project)
+            return
+        win = self.popup("新建项目", 680, 230)
+        form = ttk.Frame(win)
+        form.pack(fill="both", expand=True, padx=self.gap, pady=(self.gap, 0))
+        form.columnconfigure(2, weight=1)
+        pad = {"pady": px(4)}
+        var_local, var_repo = tk.StringVar(), tk.StringVar()
+        names = {"origin": tk.StringVar(), "safe": tk.StringVar()}
+        found = {}
+        ttk.Label(form, text="本地目录：").grid(row=0, column=0, sticky="e", **pad)
+        ttk.Entry(form, textvariable=var_local, state="readonly").grid(row=0, column=1, columnspan=2, sticky="we", **pad)
+        ttk.Label(form, text="仓库：").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Label(form, textvariable=var_repo).grid(row=1, column=1, columnspan=3, sticky="we", **pad)
+        for row, key, text in ((2, "origin", "源码目录："), (3, "safe", "脱敏目录：")):
+            ttk.Label(form, text=text).grid(row=row, column=0, sticky="e", **pad)
+            ttk.Label(form, text=conf[key].rstrip("/") + "/").grid(row=row, column=1, sticky="e", **pad)
+            ttk.Entry(form, textvariable=names[key]).grid(row=row, column=2, columnspan=2, sticky="we", **pad)
 
-    def open_dst(self):
-        d = self.var_dst.get().strip()
-        if is_remote(d):
-            self.var_status.set("副本在服务器上，无法在本机打开")
-        elif os.path.isdir(d):
-            if hasattr(os, "startfile"):
-                os.startfile(d)
-            else:
-                subprocess.Popen(["xdg-open", d])
+        def chosen(info):
+            if not win.winfo_exists():
+                return
+            found.clear()
+            found.update(info)
+            var_local.set(info["local"])
+            var_repo.set("%s    %s" % (info["url"], info["branch"]))
+            for var in names.values():
+                var.set(base_name(info["local"]))
+            ok.configure(state="normal")
+            self.var_status.set("就绪")
+
+        def browse():
+            d = filedialog.askdirectory(parent=win, title="选择本地目录")
+            if d and not self.busy:
+                self.dialog = win
+                self.run(lambda p: local_info(os.path.normpath(d)), chosen)
+
+        def create():
+            try:
+                rec = create_project(conf, found, names["origin"].get(), names["safe"].get())
+            except (ToolError, OSError) as e:
+                self.show_error(str(e) if isinstance(e, ToolError) else "项目记录保存失败", win)
+                return
+            win.destroy()
+            self.open_project(rec)
+            self.var_status.set(self.local_note(found) or "就绪")
+        ttk.Button(form, text="浏览…", command=browse).grid(row=0, column=3, padx=(px(8), 0), **pad)
+        bar = ttk.Frame(win)
+        bar.pack(side="bottom", fill="x", padx=self.gap, pady=self.gap)
+        ok = ttk.Button(bar, text="创建", style="Primary.TButton", command=create, state="disabled")
+        ok.pack(side="right")
+        ttk.Button(bar, text="取消", command=win.destroy).pack(side="right", padx=(0, px(8)))
+        win.grab_set()
+
+    def edit_settings(self, then=None):
+        tk, ttk, px = self.tk, self.ttk, self.px
+        if self.busy:
+            return
+        try:
+            hosts = [h[:2] for h in load_hosts()]
+        except ToolError as e:
+            self.show_error(str(e))
+            return
+        conf = load_settings()
+        if conf and conf["server"] not in [h[0] for h in hosts]:
+            hosts.append((conf["server"], "%s@%s:%d" % conf["server"]))
+        if not hosts:
+            self.show_error("没有服务器记录，请先在「SSH 免密登录管理」中添加")
+            return
+        servers = [h[0] for h in hosts]
+        win = self.popup("设置", 620, 230)
+        form = ttk.Frame(win)
+        form.pack(fill="both", expand=True, padx=self.gap, pady=(self.gap, 0))
+        form.columnconfigure(1, weight=1)
+        pad = {"pady": px(4)}
+        ttk.Label(form, text="服务器：").grid(row=0, column=0, sticky="e", **pad)
+        cb = ttk.Combobox(form, state="readonly", values=[h[1] for h in hosts])
+        cb.grid(row=0, column=1, columnspan=2, sticky="we", **pad)
+        cb.current(servers.index(conf["server"]) if conf else 0)
+        origin = tk.StringVar(value=conf["origin"] if conf else DEFAULT_ORIGIN)
+        safe = tk.StringVar(value=conf["safe"] if conf else DEFAULT_SAFE)
+        for row, text, var in ((1, "原始代码目录：", origin), (2, "安全副本目录：", safe)):
+            ttk.Label(form, text=text).grid(row=row, column=0, sticky="e", **pad)
+            ttk.Entry(form, textvariable=var).grid(row=row, column=1, sticky="we", **pad)
+            ttk.Button(form, text="浏览…", command=lambda v=var: self.browse_remote(win, servers[cb.current()], v)).grid(
+                row=row, column=2, padx=(px(8), 0), **pad)
+
+        def save():
+            try:
+                save_settings(servers[cb.current()], origin.get(), safe.get())
+            except (ToolError, OSError) as e:
+                self.show_error(str(e) if isinstance(e, ToolError) else "设置保存失败", win)
+                return
+            win.destroy()
+            self.var_status.set("设置已保存")
+            if then:
+                then()
+        bar = ttk.Frame(win)
+        bar.pack(side="bottom", fill="x", padx=self.gap, pady=self.gap)
+        ttk.Button(bar, text="保存", style="Primary.TButton", command=save).pack(side="right")
+        ttk.Button(bar, text="取消", command=win.destroy).pack(side="right", padx=(0, px(8)))
+        win.grab_set()
 
     def copy_dst(self):
-        d = self.var_dst.get().strip()
-        try:
-            d = parse_loc(d)[1] if is_remote(d) else d  # 在服务器上使用，只要路径
-        except ToolError as e:
-            self.var_status.set(str(e))
-            return
         self.root.clipboard_clear()
-        self.root.clipboard_append(d)
-        self.var_status.set("已复制副本路径")
+        self.root.clipboard_append(self.shown["dst"].get())  # 在服务器上使用，只要路径
+        self.var_status.set("已复制脱敏路径")
 
-    def popup(self, title, width, height):
-        win = self.tk.Toplevel(self.root)
+    def popup(self, title, width, height, parent=None):
+        parent = parent or self.root
+        win = self.tk.Toplevel(parent)
         win.title(title)
-        win.transient(self.root)
-        x, y = self.root.winfo_rootx() + self.px(60), self.root.winfo_rooty() + self.px(40)
+        win.transient(parent)
+        x, y = parent.winfo_rootx() + self.px(60), parent.winfo_rooty() + self.px(40)
         win.geometry("%dx%d+%d+%d" % (self.px(width), self.px(height), x, y))
         win.bind("<Escape>", lambda e: win.destroy())
         return win
@@ -2381,31 +2459,18 @@ class App(object):
         win.grab_set()
         txt.focus_set()
 
-    def browse_remote(self, target):
+    def browse_remote(self, parent, server, target):
         tk, ttk, px = self.tk, self.ttk, self.px
         if self.busy:
             return
-        try:
-            hosts = load_hosts()
-            loc = next((v for v in (target.get(), self.var_src.get()) if is_remote(v)), "")
-            now = parse_loc(loc) if loc else None
-        except ToolError as e:
-            self.show_error(str(e))
-            return
-        if not hosts:
-            self.show_error("没有服务器记录，请先在「SSH 免密登录管理」中添加，或直接填写 ssh://账号@IP:端口/目录")
-            return
-        win = self.popup("选择服务器目录", 620, 480)
+        win = self.popup("选择服务器目录", 560, 440, parent)
         top = ttk.Frame(win)
         top.pack(fill="x", padx=self.gap, pady=(self.gap, px(6)))
         top.columnconfigure(1, weight=1)
-        ttk.Label(top, text="服务器：").grid(row=0, column=0, sticky="e", pady=px(3))
-        cb = ttk.Combobox(top, state="readonly", values=[h[1] for h in hosts])
-        cb.grid(row=0, column=1, columnspan=2, sticky="we", pady=px(3))
-        ttk.Label(top, text="目录：").grid(row=1, column=0, sticky="e", pady=px(3))
-        var = tk.StringVar(value="~")
+        ttk.Label(top, text="目录：").grid(row=0, column=0, sticky="e", pady=px(3))
+        var = tk.StringVar(value=posixpath.dirname(target.get().strip().rstrip("/")) or "/")
         ent = ttk.Entry(top, textvariable=var)
-        ent.grid(row=1, column=1, sticky="we", pady=px(3))
+        ent.grid(row=0, column=1, sticky="we", pady=px(3))
         bar = ttk.Frame(win)
         bar.pack(side="bottom", fill="x", padx=self.gap, pady=self.gap)
         card = card_frame(win)
@@ -2414,50 +2479,42 @@ class App(object):
         sb = ttk.Scrollbar(card, command=lst.yview)
         lst.configure(yscrollcommand=auto_scroll(sb, lst, side="right", fill="y"))
         lst.pack(fill="both", expand=True)
-        servers = [h[0] for h in hosts]
-        cb.current(servers.index(now[0]) if now and now[0] in servers else 0)
-        if now and now[0] in servers:
-            var.set(now[1].rstrip("/").rsplit("/", 1)[0] or "/")
 
         def shown(r):
             if win.winfo_exists():
-                if r["own"]:
-                    self.own.add(format_loc(servers[cb.current()], r["path"]))
                 var.set(r["path"])
                 lst.delete(0, "end")
                 lst.insert("end", "..", *r["dirs"])
             self.var_status.set("就绪")
 
         def go(path):
-            server = servers[cb.current()]
-            self.dialog = win
-            self.run(lambda p: remote_call(server, {"op": "dirs", "path": path}, self.cancel, p), shown)
+            if not self.busy:
+                self.dialog = win
+                self.run(lambda p: remote_call(server, {"op": "dirs", "path": path}, self.cancel, p), shown)
 
         def enter(_=None):
             if lst.curselection():
                 go(var.get().strip().rstrip("/") + "/" + lst.get(lst.curselection()[0]))
 
         def pick():
-            path = var.get().strip()
-            if not re.match(r"[/~]", path):
-                self.show_error("目录须以 / 或 ~ 开头", win)
-                return
-            loc = format_loc(servers[cb.current()], path)
-            self.picked_dir(target, loc)
+            target.set(var.get().strip())
             win.destroy()
 
-        def switch(_=None):
-            var.set("~")
-            lst.delete(0, "end")
-        cb.bind("<<ComboboxSelected>>", switch)
+        def closed(e):
+            if e.widget is win:
+                if self.dialog is win:
+                    self.cancel.set()
+                if parent.winfo_exists():
+                    parent.grab_set()
         ent.bind("<Return>", lambda e: go(var.get().strip() or "~"))
         lst.bind("<Double-Button-1>", enter)
         lst.bind("<Return>", enter)
-        ttk.Button(top, text="打开", command=lambda: go(var.get().strip() or "~")).grid(row=1, column=2, padx=(px(8), 0))
+        ttk.Button(top, text="打开", command=lambda: go(var.get().strip() or "~")).grid(row=0, column=2, padx=(px(8), 0))
         ttk.Button(bar, text="选择此目录", style="Primary.TButton", command=pick).pack(side="right")
         ttk.Button(bar, text="取消", command=win.destroy).pack(side="right", padx=(0, px(8)))
-        win.bind("<Destroy>", lambda e: self.cancel.set() if e.widget is win and self.dialog is win else None)
+        win.bind("<Destroy>", closed)
         win.grab_set()
+        go(var.get())
 
     # -- 后台任务
     def run(self, func, done):
@@ -2484,11 +2541,10 @@ class App(object):
         threading.Thread(target=work, daemon=True).start()
 
     def set_buttons(self):
-        for b in (self.btn_export, self.btn_plan, self.btn_apply):
+        for b in (self.btn_switch, self.btn_new, self.btn_set):
             b.configure(state="disabled" if self.busy else "normal")
-        for b in (self.btn_sync, self.btn_commit, self.btn_pull):  # 需要本地目录提供仓库和分支
-            b.configure(state="disabled" if self.busy or not self.var_local.get() else "normal")
-        self.cb_rec.configure(state="disabled" if self.busy else "readonly")
+        for b in (self.btn_sync, self.btn_export, self.btn_plan, self.btn_commit, self.btn_pull, self.btn_apply, self.btn_copy):
+            b.configure(state="disabled" if self.busy or not self.rec else "normal")
         self.btn_stop.configure(state="normal" if self.busy else "disabled")
 
     def poll(self):
@@ -2519,42 +2575,26 @@ class App(object):
         if self.busy:
             self.root.after(100, self.on_close)
         else:
+            self.save_record()
             self.root.destroy()
-
-    def taken(self, key, loc):
-        """目录已被另一个项目使用时提示，避免互相覆盖。"""
-        me = self.var_local.get()
-        for x in load_flows():
-            if x[key] == loc and norm(x["local"]) != norm(me or "."):
-                self.show_error("该目录已用于项目「%s」，请换一个目录" % base_name(x["local"]))
-                return True
-        return False
 
     # -- 源码与本地
     def on_sync(self):
-        src, local = self.var_src.get().strip(), self.var_local.get()
-        if not src:
-            self.var_status.set("请选择源码目录")
-            return
-        if self.taken("src", src):
-            return
+        src, local = self.rec["src"], self.rec["local"]
 
         def work(p):
             info = local_info(local)
             return info, any_sync(src, info, self.cancel, p)
 
         def done(r):
-            self.use_info(r[0])
-            self.var_src.set(r[1]["src"])
-            if not self.var_dst.get().strip():
-                self.var_dst.set(any_default_dst(r[1]["src"]))
-            self.save_record()
-            note = self.local_note(r[0])
-            self.var_status.set("源码%s%s" % (r[1]["text"], "；" + note if note else ""))
+            info, r = r
+            self.save_record(url=info["url"], branch=info["branch"], src=r["src"])
+            note = self.local_note(info)
+            self.var_status.set("源码%s%s" % (r["text"], "；" + note if note else ""))
         self.run(work, done)
 
     def on_pull(self):
-        local = self.var_local.get()
+        local = self.rec["local"]
 
         def done(n):
             self.save_record()
@@ -2593,7 +2633,7 @@ class App(object):
         lst.configure(yscrollcommand=auto_scroll(sb, lst, side="right", fill="y"))
         lst.pack(fill="both", expand=True)
         lst.insert("end", *["%s  %s%s" % (c.kind, c.rel, "（%s）" % c.note if c.note else "") for c in picked])
-        dst, local = self.state["dst"], self.var_local.get()
+        dst, local = self.state["dst"], self.rec["local"]
 
         def go():
             message = txt.get("1.0", "end").strip()
@@ -2614,8 +2654,7 @@ class App(object):
     def committed(self, r):
         from tkinter import messagebox
         info, r = r
-        self.use_info(info)
-        self.save_record()
+        self.save_record(url=info["url"], branch=info["branch"])
         done = set(r["done"])
         self.set_changes(self.state, [c for c in self.changes if c.rel not in done])
         self.var_status.set(r["text"])
@@ -2630,14 +2669,8 @@ class App(object):
     # -- 生成
     def on_export(self):
         from tkinter import messagebox
-        src, dst = self.var_src.get().strip(), self.var_dst.get().strip()
-        if not src or not dst:
-            self.var_status.set("请选择源码目录和脱敏目录")
-            return
+        src, dst = self.rec["src"], self.rec["dst"]
         strict, exclude = split_names(self.var_strict.get()), split_names(self.var_exclude.get())
-
-        if self.taken("dst", dst):
-            return
 
         def start(n):
             if n and not messagebox.askyesno(APP_TITLE, "副本里有 %d 个尚未写回的改动，确定丢弃？" % n,
@@ -2652,8 +2685,7 @@ class App(object):
         self.report += [(rel, "未包含", why) for rel, why in sorted(r["skipped"])]
         self.fill_report()
         self.set_changes(None, [])
-        self.var_dst.set(r["dst"])
-        self.save_record()
+        self.save_record(dst=r["dst"])
         self.nb.select(0)
         self.var_status.set("已生成 %d 个文件，复查通过%s%s" % (r["files"], words_text(r), "" if r["git"] else "；未能建立 git 基线"))
 
@@ -2666,17 +2698,15 @@ class App(object):
 
     # -- 写回
     def on_plan(self, then=None):
-        dst = self.var_dst.get().strip()
+        dst = self.rec["dst"]
 
         def done(r):
             self.planned(*r)
             if then:
                 then()
-        if dst:
-            self.run(lambda p: any_plan(dst, self.cancel, p), done)
+        self.run(lambda p: any_plan(dst, self.cancel, p), done)
 
     def planned(self, state, changes):
-        self.var_dst.set(state["dst"])
         self.set_changes(state, changes)
         self.nb.select(1)
         self.var_status.set("共 %d 个改动" % len(changes))
@@ -3150,7 +3180,31 @@ $pem = "%s";
         ok("地址去凭证", clean_url("https://tok:pw@h/a.git") == "https://h/a.git" and clean_url("git@h:a/b.git") == "git@h:a/b.git")
         if git:
             git_flow("本机流程：", "", os.path.join(root, "code", "demo"), os.path.join(root, "safe2", "demo"))
-            ok("记录以项目名显示", [n for n, x in list_records() if x["local"]] == ["demo"])
+            ok("不在服务器上的项目不列出", not list_records())
+
+        # 全局目录与项目记录
+        host = ("root", "10.0.0.1", 22)
+        ok("未设置全局目录", load_settings() is None)
+        for name, a, b, word in (("相对路径", "srv/a", "/srv/b", "原始代码目录"), ("根目录", "/srv/a", "//", "安全副本目录"),
+                                 ("相同", "/srv/a", "/srv/a/", "互相包含"), ("包含", "/srv/x/../a", "/srv/a/b", "互相包含")):
+            ok("全局目录拒绝：" + name, raises(lambda: save_settings(host, a, b), word) and load_settings() is None)
+        save_settings(host, "/srv/code-origin/", " /srv/code-safe ")
+        conf = load_settings()
+        ok("全局目录保存", conf == {"server": host, "origin": "/srv/code-origin", "safe": "/srv/code-safe"})
+        info = {"local": os.path.join(root, "p1", "shop"), "url": "git@h:a/shop.git", "branch": "main", "author": ["me", "m@x"]}
+        info2 = dict(info, local=os.path.join(root, "p2", "shop"))
+        rec = create_project(conf, info, "shop", "shop")
+        ok("新建项目位于全局目录下", rec["src"] == "ssh://root@10.0.0.1:22/srv/code-origin/shop"
+           and rec["dst"] == "ssh://root@10.0.0.1:22/srv/code-safe/shop" and "author" not in rec)
+        ok("项目以本地目录名显示", [n for n, _ in list_records()] == ["shop"])
+        ok("目录名只能一级", all(raises(lambda: create_project(conf, info2, n, "x"), "斜杠") for n in ("", "..", "a/b", "a\\b", "a\nb")))
+        ok("本地目录不能重复建项目", raises(lambda: create_project(conf, info, "s2", "s2"), "已有项目"))
+        ok("目录不能被两个项目共用", raises(lambda: create_project(conf, info2, "shop", "s2"), "已用于")
+           and raises(lambda: create_project(conf, info2, "s2", "shop"), "已用于"))
+        create_project(conf, info2, "shop-2", "shop-2")
+        ok("同名项目带路径区分", sorted(n for n, _ in list_records()) == sorted("shop（%s）" % x["local"] for x in (info, info2)))
+        remove_record(rec)
+        ok("移除只去掉对应记录", [x["local"] for _, x in list_records()] == [info2["local"]])
 
         # 服务器：用本机 sh 代替 ssh，其余与真实流程一致
         ok("地址解析", parse_loc("ssh://root@10.0.0.1:2222/~/a") == (("root", "10.0.0.1", 2222), "~/a")
@@ -3173,7 +3227,6 @@ $pem = "%s";
                                 if "backup" not in d.split(os.sep) for f in fs)
                 ok("服务器上不留脚本和敏感词", b"def serve" not in kept and "words.dat" not in os.listdir(os.path.join(far, "home"))
                    and not any(json.dumps(w)[1:-1].encode() in kept for w in words[:3]))
-                ok("本机记住服务器项目", "ssh://u@h:22" + there in [x["dst"] for x in list_states()])
                 ok("列出服务器目录", remote_call(("u", "h", 22), {"op": "dirs", "path": far})["dirs"] == ["AiSafe", "home"])
                 ok("服务器错误可读", raises(lambda: any_plan("ssh://u@h/none"), "没有这个副本"))
                 stop, many = threading.Event(), os.path.join(root, "many")
