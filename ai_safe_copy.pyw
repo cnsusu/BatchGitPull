@@ -8,7 +8,9 @@ AiSafeCopy —— 给 AI 分析 / 重构用的「脱敏代码副本」生成与�
   生成安全副本                    python ai_safe_copy.pyw --export 源项目 [副本目录] [--strict a,b] [--exclude c,d] [--discard]
   查看 AI 在副本里的改动          python ai_safe_copy.pyw --changes 副本目录
   还原密钥并写回源项目            python ai_safe_copy.pyw --apply 副本目录 [--only 路径1,路径2]
+  设置敏感词（每行一个，- 为标准输入） python ai_safe_copy.pyw --set-words 清单.txt
   自测（只用临时目录）            python ai_safe_copy.pyw --selftest
+  目录可以是服务器位置：ssh://账号@IP:端口/目录（~ 开头表示家目录），源项目和副本须在同一台服务器
 
 原理：
   1. 源项目只读。.git / .svn / Runtime / .idea / 证书 / 日志 / 二进制等一律不进副本，历史提交因此完全不可见；
@@ -17,8 +19,11 @@ AiSafeCopy —— 给 AI 分析 / 重构用的「脱敏代码副本」生成与�
   3. 占位符 = 本机密钥对原值做 HMAC，同一个值占位符相同，无法反推；原值不落盘。行号与原文件一致；
   4. 副本先在临时目录生成并复查，发现残留就整体作废，通过后才改名为正式目录，并建一个全新的单提交 git 基线；
   5. 写回时在本机重新扫描源项目得到「占位符 -> 原值」，还原后写入；占位符跨文件出现、原文件已变化等情况一律拒绝。
+  6. 自定义敏感词只存本机，出现在任何位置都强制替换；
+  7. 服务器目录：把本脚本经 ssh 标准输入交给服务器的 python3（3.6+）在内存中运行，不安装任何文件。
+     脱敏、还原、写回都在服务器上完成，传回本机的只有统计和脱敏后的比对，原值不离开服务器。
 
-只依赖 Python 3.10+ 标准库；git 仅用于给副本建基线，没有也能用。
+本机只依赖 Python 3.10+ 标准库；在服务器上运行的部分须兼容 3.6。git 仅用于给副本建基线，没有也能用。
 """
 
 import base64
@@ -84,7 +89,9 @@ def home_dir():
     base = os.environ.get("AI_SAFE_COPY_HOME")
     if not base:
         base = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~/.config"), "AiSafeCopy")
-    os.makedirs(base, exist_ok=True)
+    if not os.path.isdir(base):
+        os.makedirs(base, exist_ok=True)
+        os.chmod(base, 0o700)
     return base
 
 
@@ -126,7 +133,7 @@ def state_path(dst):
 def write_json(path, obj):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False)
+        json.dump(obj, f)  # 保持 ASCII 转义：服务器上可能有非 UTF-8 文件名
     os.replace(tmp, path)
 
 
@@ -148,7 +155,97 @@ def list_states():
                     out.append(json.load(f))
             except (OSError, ValueError):
                 pass
-    return sorted(out, key=lambda s: s.get("time", 0), reverse=True)
+    return sorted(out + load_remotes(), key=lambda s: s.get("time", 0), reverse=True)
+
+
+def remotes_path():
+    return os.path.join(home_dir(), "remotes.json")
+
+
+def load_remotes():
+    """服务器项目的本机记录：只有位置和选项。"""
+    try:
+        with open(remotes_path(), encoding="utf-8") as f:
+            return [x for x in json.load(f) if isinstance(x, dict) and {"src", "dst", "strict", "exclude"} <= set(x)]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def save_remote(rec):
+    write_json(remotes_path(), [rec] + [x for x in load_remotes() if x["dst"] != rec["dst"]][:49])
+
+
+# ---------------------------------------------------------------- 自定义敏感词
+
+def dpapi(data, protect):
+    """Windows DPAPI：密文只有当前 Windows 用户能解开。"""
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("ptr", ctypes.POINTER(ctypes.c_char))]
+    buf = ctypes.create_string_buffer(data, len(data))
+    src, out = Blob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), Blob()
+    dll = ctypes.windll.crypt32
+    func = dll.CryptProtectData if protect else dll.CryptUnprotectData
+    func.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                     wintypes.DWORD, ctypes.POINTER(Blob)]
+    func.restype = wintypes.BOOL
+    if not func(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):  # 1 = 不弹界面
+        raise ToolError("敏感词清单%s失败" % ("加密" if protect else "解密"))
+    try:
+        return ctypes.string_at(out.ptr, out.size)
+    finally:
+        free = ctypes.windll.kernel32.LocalFree
+        free.argtypes, free.restype = [ctypes.c_void_p], ctypes.c_void_p
+        free(ctypes.cast(out.ptr, ctypes.c_void_p))
+
+
+def words_path():
+    return os.path.join(home_dir(), "words.dat")
+
+
+def check_words(lines):
+    """去空去重；太短的词会把代码换得面目全非，直接拒绝。报错只给行号。"""
+    out = []
+    for i, w in enumerate(lines, 1):
+        w = w.strip()
+        if not w or w in out:
+            continue
+        if len(w) < (3 if all(c < "\x80" for c in w) else 2) or len(w) > 500:
+            raise ToolError("第 %d 行长度不合适（英文数字至少 3 个字符，中文至少 2 个）" % i)
+        out.append(w)
+    if len(out) > 500:
+        raise ToolError("敏感词最多 500 个")
+    return out
+
+
+def load_words():
+    try:
+        data = read_bytes(words_path())
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise ToolError("无法读取敏感词清单")
+    try:
+        return check_words(json.loads((dpapi(data, False) if os.name == "nt" else data).decode("utf-8")))
+    except ValueError:
+        raise ToolError("敏感词清单已损坏：%s" % words_path())
+
+
+def save_words(lines):
+    words = check_words(lines)
+    data = json.dumps(words).encode("utf-8")
+    tmp = words_path() + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(dpapi(data, True) if os.name == "nt" else data)
+    os.replace(tmp, words_path())
+    return words
+
+
+def word_hash(key, w):
+    return digest(key, b"word:" + w.encode("utf-8", "surrogatepass"))[:24]
 
 
 def default_dst(src):
@@ -551,7 +648,17 @@ def merge(spans):
 class Known(object):
     """已确认的密码类原值，用来在规则识别不到的位置继续替换。"""
 
-    def __init__(self):
+    def __init__(self, words=()):
+        self.forms = []        # 自定义敏感词：[(写法, 所属词)]，任意位置强制替换
+        self.hits = set()
+        for w in words:
+            forms = {w, json.dumps(w)[1:-1], json.dumps(w, ensure_ascii=False)[1:-1], w.replace("/", "\\/"),
+                     w.replace("\\", "\\\\").replace("'", "\\'")}
+            if len(w) >= 6:
+                forms |= {urllib.parse.quote(w, safe=""), base64.b64encode(w.encode("utf-8", "replace")).decode()}
+            for enc in ("utf-8", "gb18030"):  # 编码混乱、只能按 latin-1 读的文件
+                forms.add(w.encode(enc, "replace").decode("latin-1"))
+            self.forms += [(f, w) for f in sorted(forms)]
         self.anywhere = {}     # 足够独特：任意位置替换（前后不能紧挨字母数字）
         self.literal = set()   # 配置目录里的弱口令 / 普通单词：只替换整个字符串字面量
 
@@ -579,7 +686,16 @@ class Known(object):
         if v not in self.anywhere:
             self.anywhere[v] = re.compile(r"(?<![A-Za-z0-9])" + re.escape(v) + r"(?![A-Za-z0-9])")
 
+    def find_words(self, text):
+        for form, w in self.forms:
+            i = text.find(form)
+            while i >= 0:
+                self.hits.add(w)
+                yield i, i + len(form), "WORD"
+                i = text.find(form, i + len(form))
+
     def find(self, text):
+        yield from self.find_words(text)
         for v, regex in self.anywhere.items():
             if v in text:
                 for m in regex.finditer(text):
@@ -591,12 +707,18 @@ class Known(object):
 
 
 class Sanitizer(object):
-    def __init__(self, key):
+    def __init__(self, key, words=()):
         self.key = key
-        self.known = Known()
+        self.known = Known(words)
 
     def token(self, value, kind):
         return "__REDACTED_%s_%s__" % (kind, digest(self.key, value.encode("utf-8", "surrogatepass"))[:12])
+
+    def mask(self, text):
+        """遮住文件名里的敏感词。"""
+        for a, b, _ in reversed(merge(self.known.find_words(text))):
+            text = text[:a] + "***" + text[b:]
+        return text
 
     def collect(self, text, ext, strict):
         """登记原值；返回规则是否有命中。"""
@@ -639,14 +761,15 @@ def check_cancel(cancel):
 class Project(object):
     """对源项目的一次只读扫描；导出和写回共用，保证两边得到同样的占位符。"""
 
-    def __init__(self, src, strict=(), exclude=(), cancel=None, progress=None):
+    def __init__(self, src, strict=(), exclude=(), cancel=None, progress=None, words=()):
         self.src = os.path.abspath(src)
         self.strict = STRICT + tuple(strict)
         self.exclude = EXCLUDE + tuple(exclude)
         self.cancel = cancel
         self.progress = progress or (lambda *a: None)
         self.key = local_key()
-        self.san = Sanitizer(self.key)
+        self.words = list(words)
+        self.san = Sanitizer(self.key, self.words)
         self.skipped = []
         self.files = []
         self._scan()
@@ -666,6 +789,9 @@ class Project(object):
             self.progress("扫描", i + 1, len(todo))
             if rel == GUIDE_NAME:
                 self.skipped.append((rel, "排除"))
+                continue
+            if next(self.san.known.find_words(rel), None):
+                self.skipped.append((rel, "路径含敏感词"))
                 continue
             ext, strict = ext_of(rel), match_any(rel, self.strict)
             try:
@@ -757,7 +883,7 @@ def verify_copy(root, proj):
         check_cancel(proj.cancel)
         if rel == GUIDE_NAME:
             continue
-        if rel not in meta or match_any(rel, proj.exclude):
+        if rel not in meta or match_any(rel, proj.exclude) or next(proj.san.known.find_words(rel), None):
             bad.append("%s：不应出现的文件" % rel)
             continue
         text, _ = decode(read_bytes(path))
@@ -767,14 +893,14 @@ def verify_copy(root, proj):
     return bad
 
 
-def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress=None):
+def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress=None, words=()):
     src, dst = os.path.abspath(os.path.expanduser(src)), os.path.abspath(os.path.expanduser(dst))
     check_paths(src, dst)
     if os.path.isdir(dst) and os.listdir(dst) and not discard:
         n = len(diff_copy(dst, load_state(dst)))
         if n:
             raise ToolError("副本里有 %d 个尚未写回的改动" % n)
-    proj = Project(src, strict, exclude, cancel, progress)
+    proj = Project(src, strict, exclude, cancel, progress, words)
     if not proj.files:
         raise ToolError("没有可导出的文件")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -790,6 +916,8 @@ def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "wb") as f:
                 f.write(out)
+            if os.name == "posix":
+                shutil.copymode(item[1], target)
             files[rel] = [digest(proj.key, raw), digest(proj.key, out)]
             if counts or is_strict:
                 report.append((rel, "严格脱敏" if is_strict else "脱敏", counts))
@@ -799,12 +927,14 @@ def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress
         bad = verify_copy(tmp, proj)
         if bad:
             raise ToolError("复查发现残留，副本已作废：\n" + "\n".join(bad[:30]))
-        with open(os.path.join(tmp, GUIDE_NAME), "w", encoding="utf-8", newline="\n") as f:
+        with open(os.path.join(tmp, GUIDE_NAME), "w", encoding="utf-8", errors="replace", newline="\n") as f:
             f.write(GUIDE)
-            f.writelines("- `%s`（%s）\n" % x for x in sorted(proj.skipped)[:300])
+            f.writelines("- `%s`（%s）\n" % (proj.san.mask(rel), why) for rel, why in sorted(proj.skipped)[:300])
             if len(proj.skipped) > 300:
                 f.write("- 其余 %d 项从略\n" % (len(proj.skipped) - 300))
         has_git = git_baseline(tmp)
+        if os.name == "posix":
+            shutil.copymode(src, tmp)  # mkdtemp 默认 0700，改为与源项目一致
         check_cancel(cancel)
         old = None
         if os.path.isdir(dst):
@@ -820,13 +950,15 @@ def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress
                 os.rename(old, dst)
             raise ToolError("无法写入副本目录")
         write_json(state_path(dst), {"src": src, "dst": dst, "strict": list(strict), "exclude": list(exclude),
-                                     "time": int(datetime.datetime.now().timestamp()), "files": files})
+                                     "time": int(datetime.datetime.now().timestamp()), "files": files,
+                                     "words": [word_hash(proj.key, w) for w in proj.words]})
     finally:
         if os.path.isdir(tmp):
             rmtree(tmp)
     if old:
         rmtree(old)
-    return {"dst": dst, "files": len(files), "report": report, "skipped": proj.skipped, "totals": totals, "git": has_git}
+    return {"dst": dst, "files": len(files), "report": report, "skipped": proj.skipped, "totals": totals, "git": has_git,
+            "words": [len(proj.words), len(proj.san.known.hits)]}
 
 
 # ---------------------------------------------------------------- 写回
@@ -877,7 +1009,7 @@ class Change(object):
         return "\n".join(difflib.unified_diff(a, b, "原文件（脱敏）", "副本", lineterm=""))
 
 
-def plan(dst, cancel=None, progress=None):
+def plan(dst, cancel=None, progress=None, words=()):
     """计算写回计划，不写任何文件。"""
     dst = os.path.abspath(os.path.expanduser(dst))
     state = load_state(dst)
@@ -887,7 +1019,11 @@ def plan(dst, cancel=None, progress=None):
     src = state["src"]
     if not os.path.isdir(src):
         raise ToolError("源项目目录不存在")
-    proj = Project(src, state["strict"], state["exclude"], cancel, progress)
+    key, used = local_key(), set(state.get("words", ()))
+    # 只用生成副本时的那些词，之后新增的词不影响已有副本写回
+    words = [w for w in words if word_hash(key, w) in used]
+    lost = len(used) - len(words)
+    proj = Project(src, state["strict"], state["exclude"], cancel, progress, words)
     meta = {f[0]: f for f in proj.files}
     for c in changes:
         check_cancel(cancel)
@@ -906,7 +1042,8 @@ def plan(dst, cancel=None, progress=None):
             if digest(proj.key, raw) != state["files"][c.rel][0]:
                 c.error = "原文件在生成副本后被改过"
             elif digest(proj.key, c.base) != state["files"][c.rel][1]:
-                c.error = "脱敏结果已变化，请重新生成副本"
+                c.error = "生成副本时的敏感词有 %d 个不在当前清单中，请加回后重试" % lost if lost else \
+                    "脱敏结果已变化，请重新生成副本"
         if c.kind == "删除":
             c.note = "将删除原文件"
             continue
@@ -924,7 +1061,7 @@ def plan(dst, cancel=None, progress=None):
         if c.new.count(b"__REDACTED_") != sum(new_n.values()):
             c.error = "占位符被改坏"
             continue
-        if enc and enc != "utf-8" and c.new and decode(c.new)[1] != enc and not c.new.isascii():
+        if enc and enc != "utf-8" and c.new and decode(c.new)[1] != enc and any(x > 127 for x in c.new):
             c.error = "文件编码被改变（原为 %s）" % ("GBK" if enc == "gb18030" else enc)
             continue
         notes = []
@@ -965,6 +1102,7 @@ def apply_changes(state, changes):
                 state["files"].pop(c.rel, None)
             else:
                 os.makedirs(os.path.dirname(target), exist_ok=True)
+                owner = os.stat(target if c.kind == "修改" else os.path.dirname(target))
                 fd, tmp = tempfile.mkstemp(prefix=".aisafe-", dir=os.path.dirname(target))
                 with os.fdopen(fd, "wb") as f:
                     f.write(c.data)
@@ -972,6 +1110,11 @@ def apply_changes(state, changes):
                     shutil.copymode(target, tmp)
                 else:
                     os.chmod(tmp, 0o644)
+                if os.name == "posix" and (owner.st_uid, owner.st_gid) != (os.stat(tmp).st_uid, os.stat(tmp).st_gid):
+                    try:  # 服务器上常以 root 写回，保持文件原来的属主
+                        os.chown(tmp, owner.st_uid, owner.st_gid)
+                    except OSError:
+                        raise ToolError("无法保持文件属主，请换用该文件的属主账号")
                 os.replace(tmp, target)
                 tmp = None
                 state["files"][c.rel] = [digest(key, c.data), c.copy_hash]
@@ -987,11 +1130,313 @@ def apply_changes(state, changes):
 
 
 KIND_TEXT = {"PWD": "密码/密钥", "TOKEN": "令牌", "KEY": "密钥", "CRED": "账号密码", "HOST": "IP", "STR": "配置值",
-             "COMMENT": "注释", "NUM": "长数字"}
+             "COMMENT": "注释", "NUM": "长数字", "WORD": "敏感词"}
 
 
 def counts_text(counts):
     return "，".join("%s %d" % (KIND_TEXT[k], counts[k]) for k in KIND_TEXT if counts.get(k))
+
+
+def words_text(r):
+    return "；敏感词 %d 个，命中 %d 个" % tuple(r["words"]) if r["words"][0] else ""
+
+
+def pending(dst):
+    """副本里尚未写回的改动数。"""
+    dst = os.path.abspath(os.path.expanduser(dst))
+    state = load_state(dst)
+    return len(diff_copy(dst, state)) if state and os.path.isdir(dst) and os.listdir(dst) else 0
+
+
+def internal_error(e):
+    """未预料的异常：只报类型和位置，不带可能含原值的内容。"""
+    tb = e.__traceback__
+    while tb and tb.tb_next:
+        tb = tb.tb_next
+    return "内部错误：%s（第 %s 行）" % (type(e).__name__, tb.tb_lineno if tb else "?")
+
+
+# ---------------------------------------------------------------- 服务器端（经 ssh 在远端内存中运行）
+
+MARK = "\x1eASC "
+MAX_DIFF = 400000
+
+
+def clip(text):
+    return text if len(text) <= MAX_DIFF else text[:MAX_DIFF] + "\n… 内容过长，其余未显示"
+
+
+def list_dirs(path):
+    path = os.path.abspath(os.path.expanduser(path))
+    try:
+        names = sorted(e.name for e in os.scandir(path) if e.is_dir())
+    except OSError as e:
+        raise ToolError("无法打开目录：%s" % (e.strerror or "未知错误"))
+    return {"path": path, "dirs": names[:2000]}
+
+
+def serve():
+    """读一个请求，执行，逐行回报进度和结果。标准输入关闭 = 本机要求停止。"""
+    req = json.loads(sys.stdin.buffer.readline().decode("ascii"))
+    cancel, last = threading.Event(), [0.0]
+
+    def send(obj):
+        sys.stdout.write(MARK + json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+    def progress(stage, i, n):
+        now = datetime.datetime.now().timestamp()
+        if now - last[0] > 0.2 or i == n:
+            last[0] = now
+            send({"progress": [stage, i, n]})
+
+    def watch():
+        sys.stdin.buffer.read()
+        cancel.set()
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        op, words = req["op"], req.get("words", [])
+        if op == "dirs":
+            out = list_dirs(req["path"])
+        elif op == "pending":
+            out = pending(req["dst"])
+        elif op == "export":
+            out = export(req["src"], req["dst"], req["strict"], req["exclude"], req["discard"], cancel, progress, words)
+        else:
+            state, changes = plan(req["dst"], cancel, progress, words)
+            if op == "plan":
+                out = {"src": state["src"], "dst": state["dst"], "changes": [
+                    [c.rel, c.kind, c.error, c.note, c.copy_hash, clip(c.diff())] for c in changes]}
+            else:
+                # 重新计算计划，只写用户看过的那一版
+                want = {x[0]: x[1:] for x in req["changes"]}
+                picked = [c for c in changes if c.rel in want]
+                for c in picked:
+                    if [c.kind, c.note, c.copy_hash] != want[c.rel] and not c.error:
+                        c.error = "副本在检查后又有变化，请重新检查"
+                out = list(apply_changes(state, picked))
+                out[1] += [(rel, "改动已不存在") for rel in want if rel not in {c.rel for c in changes}]
+        send({"ok": out})
+    except BrokenPipeError:
+        pass
+    except ToolError as e:
+        send({"error": str(e)})
+    except Exception as e:
+        send({"error": internal_error(e)})
+    os._exit(0)  # watch 线程可能仍阻塞在读标准输入
+
+
+# ---------------------------------------------------------------- 本机端：ssh
+
+RE_HOST = re.compile(r"^[A-Za-z0-9.:][A-Za-z0-9.:\-]{0,252}$")
+RE_USER = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,31}\$?$")
+RE_LOC = re.compile(r"^ssh://([^@/\s]+)@(\[[^\]/\s]+\]|[^/:\s]+)(?::(\d+))?(/.*)?$", re.I)
+LEGACY_OPTS = ("-o", "HostKeyAlgorithms=+ssh-rsa", "-o", "PubkeyAcceptedKeyTypes=+ssh-rsa")
+SSH_ERRORS = (
+    (("REMOTE HOST IDENTIFICATION HAS CHANGED", "Host key verification failed"),
+     "服务器主机指纹与本机记录不一致，请确认后在「SSH 免密登录管理」中清除旧指纹"),
+    (("UNPROTECTED PRIVATE KEY FILE", "bad permissions", "Bad owner or permissions"),
+     "本机 ~/.ssh 下的文件权限过宽，请在「SSH 免密登录管理」中检测该服务器以自动修复"),
+    (("Permission denied",), "密钥登录被拒绝，请先在「SSH 免密登录管理」中配置免密"),
+    (("no matching host key type",), "服务器 SSH 版本过旧，请在「SSH 免密登录管理」里勾选「兼容旧服务器」并配置免密"),
+    (("Connection refused",), "连接被拒绝：端口不对，或服务器 sshd 没有运行"),
+    (("timed out",), "连接超时：IP/端口不通，或被防火墙拦截"),
+    (("Could not resolve hostname",), "无法解析主机名"),
+    (("No route to host", "Network is unreachable"), "网络不可达"),
+)
+# 先校验版本再执行正文；-I 避免导入服务器当前目录里的同名模块
+BOOT = ("import sys\nif sys.version_info<(3,6): sys.exit(97)\nb=sys.stdin.buffer\n"
+        "exec(compile(b.read(int(b.readline())).decode(\"utf-8\"),\"ai_safe_copy\",\"exec\"),{\"__name__\":\"__asc_remote__\"})")
+REMOTE_CMD = ("L=$(locale -a 2>/dev/null | grep -i -m1 'utf-*8'); [ -n \"$L\" ] && export LC_ALL=\"$L\"; "
+              "for p in python3 python3.12 python3.11 python3.10 python3.9 python3.8 python3.7 python3.6; do "
+              "if command -v $p >/dev/null 2>&1 && $p -c 'import sys; sys.exit(sys.version_info<(3,6))'; then "
+              "exec $p -I -X utf8 -c '" + BOOT + "'; fi; done; exit 97")
+
+
+def is_remote(loc):
+    return (loc or "").strip().lower().startswith("ssh://")
+
+
+def parse_loc(loc):
+    """ssh://账号@IP:端口/目录 -> ((账号, IP, 端口), 服务器路径)"""
+    m = RE_LOC.match(loc.strip())
+    if not m:
+        raise ToolError("服务器地址格式应为 ssh://账号@IP:端口/目录")
+    user, ip, port, path = m.group(1), m.group(2).strip("[]"), int(m.group(3) or 22), m.group(4) or "/~"
+    if not RE_USER.match(user) or not RE_HOST.match(ip) or not 1 <= port <= 65535 or re.search(r"[\0\r\n]", path):
+        raise ToolError("服务器地址不合法")
+    if path == "/~" or path.startswith("/~/"):
+        path = path[1:]
+    return (user, ip, port), path
+
+
+def format_loc(server, path):
+    user, ip, port = server
+    return "ssh://%s@%s:%d%s" % (user, "[%s]" % ip if ":" in ip else ip, port, path if path[:1] == "/" else "/" + path)
+
+
+def load_hosts():
+    """只读使用「SSH 免密登录管理」的服务器记录：[((账号, IP, 端口), 显示名, 是否旧服务器)]"""
+    path = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "SshKeyManage", "hosts.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            items = json.load(f).get("hosts") or {}
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, AttributeError):
+        raise ToolError("读取服务器记录失败")
+    out = []
+    for key, h in items.items() if isinstance(items, dict) else ():
+        try:
+            server = str(h.get("user", "")), str(h.get("ip") or key), int(h.get("port", 22))
+            name = " ".join(str(h.get("remark") or h.get("alias") or "").split())[:64]
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if RE_USER.match(server[0]) and RE_HOST.match(server[1]) and 1 <= server[2] <= 65535:
+            text = "%s@%s:%d" % server
+            out.append((server, "%s（%s）" % (name, text) if name and name != server[1] else text, h.get("legacy") is True))
+    return sorted(out, key=lambda x: x[1].lower())
+
+
+def ssh_argv(server):
+    exe = None
+    if os.name == "nt":
+        exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "OpenSSH", "ssh.exe")
+    if not exe or not os.path.isfile(exe):
+        exe = shutil.which("ssh")
+    if not exe:
+        raise ToolError("找不到 ssh，请在「设置 → 系统 → 可选功能」安装 OpenSSH 客户端")
+    legacy = any(s == server and old for s, _, old in load_hosts())
+    key = os.path.join(os.path.expanduser("~"), ".ssh", "id_rsa_sshkm" if legacy else "id_ed25519_sshkm")
+    return [exe, "-T", "-p", str(server[2]), "-i", key] + list(LEGACY_OPTS if legacy else ()) + [
+        "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+        "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=10",
+        "-o", "ServerAliveCountMax=3", "%s@%s" % server[:2], REMOTE_CMD]
+
+
+def remote_call(server, req, cancel=None, progress=None):
+    script = read_bytes(os.path.abspath(__file__))
+    if progress:
+        progress("连接服务器", 0, 0)
+    try:
+        p = subprocess.Popen(ssh_argv(server), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             creationflags=CREATE_NO_WINDOW)
+    except OSError:
+        raise ToolError("无法启动 ssh")
+    err, over = [], threading.Event()
+
+    def feed():
+        try:
+            p.stdin.write(b"%d\n" % len(script) + script + json.dumps(req).encode("ascii") + b"\n")
+            p.stdin.flush()
+            while not over.wait(0.1):
+                if cancel is not None and cancel.is_set():
+                    break
+            p.stdin.close()  # 服务器据此停止并清理临时目录
+            if not over.wait(8):
+                p.kill()
+        except (OSError, ValueError):
+            try:
+                p.stdin.close()
+            except (OSError, ValueError):
+                pass
+    drain = threading.Thread(target=lambda: err.append(p.stderr.read()), daemon=True)
+    feeder = threading.Thread(target=feed, daemon=True)
+    drain.start()
+    feeder.start()
+    result = None
+    try:
+        for line in p.stdout:
+            line = line.decode("utf-8", "replace")
+            i = line.find(MARK)  # 忽略登录脚本打印的内容
+            if i < 0:
+                continue
+            msg = json.loads(line[i + len(MARK):])
+            if "progress" in msg:
+                if progress:
+                    progress(*msg["progress"])
+            else:
+                result = msg
+                break
+    finally:
+        over.set()
+        try:
+            code = p.wait(10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            code = p.wait()
+        drain.join(2)
+        feeder.join(2)
+        p.stdout.close()
+    if result is None:
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("已停止")
+        if code == 97:
+            raise ToolError("服务器上需要 Python 3.6 或更高版本（python3）")
+        text = b"".join(err).decode("utf-8", "replace")
+        for keys, msg in SSH_ERRORS:
+            if any(k.lower() in text.lower() for k in keys):
+                raise ToolError(msg)
+        raise ToolError("服务器连接中断（退出码 %s）" % code)
+    if "error" in result:
+        raise ToolError(result["error"])
+    return result["ok"]
+
+
+# ---------------------------------------------------------------- 本机 / 服务器统一入口
+
+class RemoteChange(object):
+    """服务器返回的改动，只有脱敏后的比对，没有原值。"""
+
+    def __init__(self, rel, kind, error, note, copy_hash, diff):
+        self.rel, self.kind, self.error, self.note, self.copy_hash = rel, kind, error, note, copy_hash
+        self.diff = lambda: diff
+
+
+def any_default_dst(src):
+    if not is_remote(src):
+        return default_dst(src)
+    server, path = parse_loc(src)
+    return format_loc(server, "~/AiSafe/" + (path.rstrip("/").rsplit("/", 1)[-1].strip("~") or "project"))
+
+
+def any_pending(dst):
+    if not is_remote(dst):
+        return pending(dst)
+    server, path = parse_loc(dst)
+    return remote_call(server, {"op": "pending", "dst": path})
+
+
+def any_export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress=None):
+    words = load_words()
+    if not is_remote(src) and not is_remote(dst):
+        return export(src, dst, strict, exclude, discard, cancel, progress, words)
+    if not (is_remote(src) and is_remote(dst)) or parse_loc(src)[0] != parse_loc(dst)[0]:
+        raise ToolError("源项目和副本目录必须在同一台机器上")
+    server, src_path = parse_loc(src)
+    r = remote_call(server, {"op": "export", "src": src_path, "dst": parse_loc(dst)[1], "strict": list(strict),
+                             "exclude": list(exclude), "discard": discard, "words": words}, cancel, progress)
+    r["dst"] = format_loc(server, r["dst"])
+    save_remote({"src": src.strip(), "dst": r["dst"], "strict": list(strict), "exclude": list(exclude),
+                 "time": int(datetime.datetime.now().timestamp())})
+    return r
+
+
+def any_plan(dst, cancel=None, progress=None):
+    if not is_remote(dst):
+        return plan(dst, cancel, progress, load_words())
+    server, path = parse_loc(dst)
+    r = remote_call(server, {"op": "plan", "dst": path, "words": load_words()}, cancel, progress)
+    return ({"src": format_loc(server, r["src"]), "dst": format_loc(server, r["dst"])},
+            [RemoteChange(*c) for c in r["changes"]])
+
+
+def any_apply(state, changes, progress=None):
+    if not is_remote(state["dst"]):
+        return apply_changes(state, changes)
+    server, path = parse_loc(state["dst"])
+    return remote_call(server, {"op": "apply", "dst": path, "words": load_words(), "changes": [
+        [c.rel, c.kind, c.note, c.copy_hash] for c in changes]}, None, progress)
 
 
 # ---- 界面样式：四个工具各带一份相同的副本（须能单独复制运行），改动时同步替换整段 ----
@@ -1225,6 +1670,7 @@ class App(object):
         self.q = queue.Queue()
         self.cancel = threading.Event()
         self.busy = False
+        self.dialog = None
         self.report, self.state, self.changes = [], None, []
         root.title(APP_TITLE)
         self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
@@ -1243,21 +1689,23 @@ class App(object):
         self.cb_src.grid(row=0, column=1, sticky="we", **pad)
         self.cb_src.bind("<<ComboboxSelected>>", self.on_recent)
         ttk.Button(form, text="浏览…", command=self.browse_src).grid(row=0, column=2, **pad)
+        ttk.Button(form, text="服务器…", command=self.browse_remote).grid(row=0, column=3, **pad)
         ttk.Label(form, text="副本目录：").grid(row=1, column=0, sticky="e", **pad)
         ttk.Entry(form, textvariable=self.var_dst).grid(row=1, column=1, sticky="we", **pad)
         ttk.Button(form, text="浏览…", command=self.browse_dst).grid(row=1, column=2, **pad)
         ttk.Label(form, text="追加严格脱敏：").grid(row=2, column=0, sticky="e", **pad)
-        ttk.Entry(form, textvariable=self.var_strict).grid(row=2, column=1, columnspan=2, sticky="we", **pad)
+        ttk.Entry(form, textvariable=self.var_strict).grid(row=2, column=1, columnspan=3, sticky="we", **pad)
         ttk.Label(form, text="追加排除：").grid(row=3, column=0, sticky="e", **pad)
-        ttk.Entry(form, textvariable=self.var_exclude).grid(row=3, column=1, columnspan=2, sticky="we", **pad)
+        ttk.Entry(form, textvariable=self.var_exclude).grid(row=3, column=1, columnspan=3, sticky="we", **pad)
         bar = ttk.Frame(form)
-        bar.grid(row=4, column=0, columnspan=3, sticky="we", **pad)
+        bar.grid(row=4, column=0, columnspan=4, sticky="we", **pad)
         self.btn_export = ttk.Button(bar, text="生成安全副本", style="Primary.TButton", command=self.on_export)
         self.btn_export.pack(side="left")
         self.btn_plan = ttk.Button(bar, text="检查改动", command=self.on_plan)
         self.btn_plan.pack(side="left", padx=(px(8), 0))
         self.btn_stop = ttk.Button(bar, text="停止", command=self.cancel.set, state="disabled")
         self.btn_stop.pack(side="left", padx=(px(8), 0))
+        ttk.Button(bar, text="敏感词…", command=self.edit_words).pack(side="left", padx=(px(8), 0))
         ttk.Button(bar, text="复制副本路径", command=self.copy_dst).pack(side="right")
         ttk.Button(bar, text="打开副本目录", command=self.open_dst).pack(side="right", padx=(0, px(8)))
 
@@ -1374,16 +1822,145 @@ class App(object):
 
     def open_dst(self):
         d = self.var_dst.get().strip()
-        if os.path.isdir(d):
+        if is_remote(d):
+            self.var_status.set("副本在服务器上，无法在本机打开")
+        elif os.path.isdir(d):
             if hasattr(os, "startfile"):
                 os.startfile(d)
             else:
                 subprocess.Popen(["xdg-open", d])
 
     def copy_dst(self):
+        d = self.var_dst.get().strip()
+        try:
+            d = parse_loc(d)[1] if is_remote(d) else d  # 在服务器上使用，只要路径
+        except ToolError as e:
+            self.var_status.set(str(e))
+            return
         self.root.clipboard_clear()
-        self.root.clipboard_append(self.var_dst.get().strip())
+        self.root.clipboard_append(d)
         self.var_status.set("已复制副本路径")
+
+    def popup(self, title, width, height):
+        win = self.tk.Toplevel(self.root)
+        win.title(title)
+        win.transient(self.root)
+        x, y = self.root.winfo_rootx() + self.px(60), self.root.winfo_rooty() + self.px(40)
+        win.geometry("%dx%d+%d+%d" % (self.px(width), self.px(height), x, y))
+        win.bind("<Escape>", lambda e: win.destroy())
+        return win
+
+    def show_error(self, text, parent=None):
+        from tkinter import messagebox
+        messagebox.showerror(APP_TITLE, text, parent=parent or self.root)
+
+    def edit_words(self):
+        tk, ttk, px = self.tk, self.ttk, self.px
+        try:
+            words = load_words()
+        except ToolError as e:
+            self.show_error(str(e))
+            return
+        win = self.popup("敏感词（每行一个）", 460, 420)
+        bar = ttk.Frame(win)
+        bar.pack(side="bottom", fill="x", padx=self.gap, pady=self.gap)
+        card = card_frame(win)
+        card.pack(fill="both", expand=True, padx=self.gap, pady=(self.gap, 0))
+        txt = tk.Text(card, font="TkFixedFont", wrap="none", undo=True)
+        sb = ttk.Scrollbar(card, command=txt.yview)
+        txt.configure(yscrollcommand=auto_scroll(sb, txt, side="right", fill="y"))
+        txt.pack(fill="both", expand=True)
+        txt.insert("1.0", "\n".join(words))
+        txt.edit_reset()
+
+        def save():
+            try:
+                n = len(save_words(txt.get("1.0", "end").splitlines()))
+            except (ToolError, OSError) as e:
+                self.show_error(str(e) if isinstance(e, ToolError) else "敏感词清单保存失败", win)
+                return
+            self.var_status.set("已保存 %d 个敏感词" % n)
+            win.destroy()
+        ttk.Button(bar, text="保存", style="Primary.TButton", command=save).pack(side="right")
+        ttk.Button(bar, text="取消", command=win.destroy).pack(side="right", padx=(0, px(8)))
+        win.grab_set()
+        txt.focus_set()
+
+    def browse_remote(self):
+        tk, ttk, px = self.tk, self.ttk, self.px
+        if self.busy:
+            return
+        try:
+            hosts = load_hosts()
+            now = parse_loc(self.var_src.get()) if is_remote(self.var_src.get()) else None
+        except ToolError as e:
+            self.show_error(str(e))
+            return
+        if not hosts:
+            self.show_error("没有服务器记录，请先在「SSH 免密登录管理」中添加，或直接填写 ssh://账号@IP:端口/目录")
+            return
+        win = self.popup("选择服务器目录", 620, 480)
+        top = ttk.Frame(win)
+        top.pack(fill="x", padx=self.gap, pady=(self.gap, px(6)))
+        top.columnconfigure(1, weight=1)
+        ttk.Label(top, text="服务器：").grid(row=0, column=0, sticky="e", pady=px(3))
+        cb = ttk.Combobox(top, state="readonly", values=[h[1] for h in hosts])
+        cb.grid(row=0, column=1, columnspan=2, sticky="we", pady=px(3))
+        ttk.Label(top, text="目录：").grid(row=1, column=0, sticky="e", pady=px(3))
+        var = tk.StringVar(value="~")
+        ent = ttk.Entry(top, textvariable=var)
+        ent.grid(row=1, column=1, sticky="we", pady=px(3))
+        bar = ttk.Frame(win)
+        bar.pack(side="bottom", fill="x", padx=self.gap, pady=self.gap)
+        card = card_frame(win)
+        card.pack(fill="both", expand=True, padx=self.gap)
+        lst = tk.Listbox(card, activestyle="none", borderwidth=0, highlightthickness=0)
+        sb = ttk.Scrollbar(card, command=lst.yview)
+        lst.configure(yscrollcommand=auto_scroll(sb, lst, side="right", fill="y"))
+        lst.pack(fill="both", expand=True)
+        servers = [h[0] for h in hosts]
+        cb.current(servers.index(now[0]) if now and now[0] in servers else 0)
+        if now and now[0] in servers:
+            var.set(now[1])
+
+        def shown(r):
+            if win.winfo_exists():
+                var.set(r["path"])
+                lst.delete(0, "end")
+                lst.insert("end", "..", *r["dirs"])
+            self.var_status.set("就绪")
+
+        def go(path):
+            server = servers[cb.current()]
+            self.dialog = win
+            self.run(lambda p: remote_call(server, {"op": "dirs", "path": path}, self.cancel, p), shown)
+
+        def enter(_=None):
+            if lst.curselection():
+                go(var.get().strip().rstrip("/") + "/" + lst.get(lst.curselection()[0]))
+
+        def pick():
+            path = var.get().strip()
+            if not re.match(r"[/~]", path):
+                self.show_error("目录须以 / 或 ~ 开头", win)
+                return
+            loc = format_loc(servers[cb.current()], path)
+            self.var_src.set(loc)
+            self.var_dst.set(any_default_dst(loc))
+            win.destroy()
+
+        def switch(_=None):
+            var.set("~")
+            lst.delete(0, "end")
+        cb.bind("<<ComboboxSelected>>", switch)
+        ent.bind("<Return>", lambda e: go(var.get().strip() or "~"))
+        lst.bind("<Double-Button-1>", enter)
+        lst.bind("<Return>", enter)
+        ttk.Button(top, text="打开", command=lambda: go(var.get().strip() or "~")).grid(row=1, column=2, padx=(px(8), 0))
+        ttk.Button(bar, text="选择此目录", style="Primary.TButton", command=pick).pack(side="right")
+        ttk.Button(bar, text="取消", command=win.destroy).pack(side="right", padx=(0, px(8)))
+        win.bind("<Destroy>", lambda e: self.cancel.set() if e.widget is win and self.dialog is win else None)
+        win.grab_set()
 
     # -- 后台任务
     def run(self, func, done):
@@ -1405,11 +1982,8 @@ class App(object):
                 self.q.put(("done", done, func(progress)))
             except ToolError as e:
                 self.q.put(("error", str(e)))
-            except Exception as e:  # 后台线程异常必须回到界面；只报类型和位置，不带内容
-                tb = e.__traceback__
-                while tb and tb.tb_next:
-                    tb = tb.tb_next
-                self.q.put(("error", "内部错误：%s（第 %s 行）" % (type(e).__name__, tb.tb_lineno if tb else "?")))
+            except Exception as e:  # 后台线程异常必须回到界面
+                self.q.put(("error", internal_error(e)))
         threading.Thread(target=work, daemon=True).start()
 
     def set_buttons(self):
@@ -1429,12 +2003,13 @@ class App(object):
                 self.busy = False
                 self.pbar["value"] = 0
                 self.set_buttons()
+                dialog, self.dialog = self.dialog, None
                 if m[0] == "done":
                     m[1](m[2])
                 else:
-                    from tkinter import messagebox
                     self.var_status.set(m[1].splitlines()[0])
-                    messagebox.showerror(APP_TITLE, m[1], parent=self.root)
+                    if dialog is None or dialog.winfo_exists():
+                        self.show_error(m[1], dialog)
         except queue.Empty:
             pass
         self.root.after(80, self.poll)
@@ -1454,20 +2029,14 @@ class App(object):
             self.var_status.set("请选择源项目和副本目录")
             return
         strict, exclude = split_names(self.var_strict.get()), split_names(self.var_exclude.get())
-        discard = False
-        try:
-            state = load_state(dst)
-            if state and os.path.isdir(dst) and os.listdir(dst):
-                n = len(diff_copy(dst, state))
-                if n:
-                    if not messagebox.askyesno(APP_TITLE, "副本里有 %d 个尚未写回的改动，确定丢弃？" % n,
-                                               default="no", icon="warning", parent=self.root):
-                        return
-                    discard = True
-        except (ToolError, OSError) as e:
-            messagebox.showerror(APP_TITLE, str(e), parent=self.root)
-            return
-        self.run(lambda p: export(src, dst, strict, exclude, discard, self.cancel, p), self.exported)
+
+        def start(n):
+            if n and not messagebox.askyesno(APP_TITLE, "副本里有 %d 个尚未写回的改动，确定丢弃？" % n,
+                                             default="no", icon="warning", parent=self.root):
+                self.var_status.set("就绪")
+                return
+            self.run(lambda p: any_export(src, dst, strict, exclude, bool(n), self.cancel, p), self.exported)
+        self.run(lambda p: any_pending(dst), start)
 
     def exported(self, r):
         self.report = [(rel, how, counts_text(c)) for rel, how, c in r["report"]]
@@ -1476,7 +2045,8 @@ class App(object):
         self.set_changes(None, [])
         self.load_recent()
         self.nb.select(0)
-        self.var_status.set("已生成 %d 个文件，复查通过%s" % (r["files"], "" if r["git"] else "；未能建立 git 基线"))
+        self.var_dst.set(r["dst"])
+        self.var_status.set("已生成 %d 个文件，复查通过%s%s" % (r["files"], words_text(r), "" if r["git"] else "；未能建立 git 基线"))
 
     def fill_report(self):
         self.tree_r.delete(*self.tree_r.get_children())
@@ -1489,7 +2059,7 @@ class App(object):
     def on_plan(self):
         dst = self.var_dst.get().strip()
         if dst:
-            self.run(lambda p: plan(dst, self.cancel, p), lambda r: self.planned(*r))
+            self.run(lambda p: any_plan(dst, self.cancel, p), lambda r: self.planned(*r))
 
     def planned(self, state, changes):
         self.set_changes(state, changes)
@@ -1532,7 +2102,7 @@ class App(object):
             names += "\n… 共 %d 个" % len(picked)
         if messagebox.askyesno(APP_TITLE, "写回到 %s？\n\n%s" % (self.state["src"], names), parent=self.root):
             state = self.state
-            self.run(lambda p: apply_changes(state, picked), self.applied)
+            self.run(lambda p: any_apply(state, picked, p), self.applied)
 
     def applied(self, r):
         from tkinter import messagebox
@@ -1553,27 +2123,35 @@ def cli(argv):
     g.add_argument("--export", nargs="+", metavar=("源项目", "副本目录"), help="生成安全副本")
     g.add_argument("--changes", metavar="副本目录", help="查看副本里的改动，不写入")
     g.add_argument("--apply", metavar="副本目录", help="还原密钥并写回源项目")
+    g.add_argument("--set-words", metavar="清单文件", help="用文件内容（每行一个，- 为标准输入）替换本机敏感词清单")
     ap.add_argument("--strict", default="", help="追加严格脱敏的目录或文件，逗号分隔")
     ap.add_argument("--exclude", default="", help="追加排除的目录或文件，逗号分隔")
     ap.add_argument("--discard", action="store_true", help="丢弃副本里未写回的改动")
     ap.add_argument("--only", default="", help="只写回指定文件；带提示的改动和删除必须在这里点名")
     a = ap.parse_args(argv)
     try:
+        if a.set_words:
+            try:
+                data = sys.stdin.buffer.read() if a.set_words == "-" else read_bytes(a.set_words)
+            except OSError:
+                raise ToolError("无法读取清单文件")
+            print("已保存 %d 个敏感词" % len(save_words(decode(data)[0].lstrip("\ufeff").splitlines())))
+            return 0
         if a.export:
             if len(a.export) > 2:
                 ap.error("--export 最多两个参数")
             src = a.export[0]
-            r = export(src, a.export[1] if len(a.export) > 1 else default_dst(src), split_names(a.strict),
+            r = any_export(src, a.export[1] if len(a.export) > 1 else any_default_dst(src), split_names(a.strict),
                        split_names(a.exclude), a.discard)
             for rel, how, counts in r["report"]:
                 print("[%s] %s  %s" % (how, rel, counts_text(counts)))
             for rel, why in sorted(r["skipped"]):
                 print("[未包含] %s  %s" % (rel, why))
-            print("已生成 %d 个文件，复查通过：%s" % (r["files"], r["dst"]))
+            print("已生成 %d 个文件，复查通过%s：%s" % (r["files"], words_text(r), r["dst"]))
             if not r["git"]:
                 print("未能建立 git 基线")
             return 0
-        state, changes = plan(a.changes or a.apply)
+        state, changes = any_plan(a.changes or a.apply)
         for c in changes:
             print("%s %s  %s" % (c.kind, c.rel, "拒绝：" + c.error if c.error else c.note))
         if a.changes:
@@ -1584,7 +2162,7 @@ def cli(argv):
         if missing:
             raise ToolError("没有这些改动：" + ", ".join(sorted(missing)))
         picked = [c for c in changes if (c.rel in only if only else not c.error and not c.note)]
-        done, failed, backup = apply_changes(state, picked)
+        done, failed, backup = any_apply(state, picked)
         for rel, why in failed:
             print("失败 %s：%s" % (rel, why))
         print("已写回 %d 个，未写回 %d 个%s" % (len(done), len(changes) - len(done), "，备份：" + backup if backup else ""))
@@ -1808,6 +2386,99 @@ $pem = "%s";
             with open(os.path.join(dst, "link", "evil.php"), "w") as f:
                 f.write("x")
             ok("不经链接写到项目外", plan(dst)[1][0].error != "")
+
+        # 敏感词
+        words = ["锦绣山河", "Acme/Corp", "it's-me", "zed", "Unused-Word"]
+        save_words(["", " 锦绣山河 "] + words[1:] + ["zed"])
+        ok("敏感词去重并可读回", load_words() == words)
+        ok("过短的敏感词被拒绝且不回显", raises(lambda: save_words(["ok-word", "q"]), "第 2 行"))
+        if os.name == "posix":
+            ok("敏感词清单仅本人可读", stat.S_IMODE(os.stat(words_path()).st_mode) == 0o600)
+        put("Word.php", "<?php\n// 锦绣山河科技 Xzedy\n$a='Acme/Corp'; $b='it\\'s-me'; $n='%s'; $u='%s'; $j='%s'; $h='abc';\n" % (
+            base64.b64encode(b"Acme/Corp").decode(), urllib.parse.quote("锦绣山河"), json.dumps("锦绣山河")[1:-1]))
+        put("Gw.php", "<?php\n$t = '锦绣山河';\n".encode("gbk"))
+        put("Mix.php", b"<?php\n// \xff " + "锦绣山河".encode("utf-8") + b"\n")
+        put("docs/锦绣山河.md", "x\n")
+        word_raw = get(src, "Word.php")
+
+        def word_free(base):
+            data = b"\n".join(os.path.relpath(p, base).encode() + read_bytes(p) for d, _, fs in os.walk(base)
+                              if ".git" not in d.split(os.sep) for p in (os.path.join(d, f) for f in fs))
+            forms = [f.encode() for f, _ in Known(words).forms] + ["锦绣山河".encode("gbk")]
+            return not any(f in data for f in forms)
+
+        def flow(tag, s_loc, d_loc, folder):
+            """同一套流程分别跑本机和服务器：生成、比对、写回。"""
+            nonlocal dst
+            before = snapshot()
+            r = any_export(s_loc, d_loc, discard=True)
+            ok(tag + "敏感词不在副本中（含编码写法和文件名）", word_free(folder) and r["words"] == [5, 4])
+            ok(tag + "含敏感词的路径不导出", ("docs/锦绣山河.md", "路径含敏感词") in [tuple(x) for x in r["skipped"]])
+            ok(tag + "导出不改源项目", snapshot() == before)
+            dst = folder
+            edit("Word.php", b"$h='abc'", b"$h='xyz'")
+            edit("Gw.php", b"$t =", b"$t2 =")
+            ok(tag + "未写回计数", any_pending(d_loc) == 2)
+            ok(tag + "有改动时拒绝覆盖", raises(lambda: any_export(s_loc, d_loc), "尚未写回"))
+            save_words(words + ["xyz"])
+            state, ch = any_plan(d_loc)
+            ok(tag + "新增敏感词不影响旧副本", len(ch) == 2 and not any(c.error for c in ch))
+            ok(tag + "比对不含敏感词", not any(w in c.diff() for c in ch for w in words))
+            save_words(words[1:])
+            ok(tag + "移除敏感词后提示加回", all("加回" in c.error for c in any_plan(d_loc)[1]))
+            save_words(words)
+            state, ch = any_plan(d_loc)
+            edit("Gw.php", b"$t2 =", b"$t3 =")
+            done, failed, _ = any_apply(state, ch) if is_remote(d_loc) else (["Word.php"], [("Gw.php", "")], "")
+            if is_remote(d_loc):
+                ok(tag + "检查后又变化的文件不写回", done == ["Word.php"] and [f[0] for f in failed] == ["Gw.php"])
+            else:
+                any_apply(state, [c for c in ch if c.rel == "Word.php"])
+            ok(tag + "写回还原敏感词", get(src, "Word.php") == word_raw.replace(b"'abc'", b"'xyz'"))
+            put("Word.php", word_raw)
+        flow("", src, dst, dst)
+        with open(state_path(dst), "rb") as f:
+            st = f.read()
+        ok("状态文件不含敏感词", not any(json.dumps(w)[1:-1].encode() in st or w.encode() in st for w in words[:3]))
+
+        # 服务器：用本机 sh 代替 ssh，其余与真实流程一致
+        ok("地址解析", parse_loc("ssh://root@10.0.0.1:2222/~/a") == (("root", "10.0.0.1", 2222), "~/a")
+           and parse_loc("ssh://u@[::1]/srv/x") == (("u", "::1", 22), "/srv/x")
+           and format_loc(("u", "::1", 22), "/srv/x") == "ssh://u@[::1]:22/srv/x"
+           and raises(lambda: parse_loc("ssh://-oProxy@h/x"), "不合法") and raises(lambda: parse_loc("ssh://u@h:0/x"), "不合法"))
+        ok("源和副本须在同一台机器", raises(lambda: any_export("ssh://u@h/x", dst), "同一台"))
+        if os.name != "posix":
+            print("SKIP 服务器流程（需要 sh）")
+        else:
+            global ssh_argv
+            real_argv, far = ssh_argv, os.path.join(root, "far")
+            sh = "echo 登录提示; export HOME='%s' AI_SAFE_COPY_HOME='%s'; " % (far, os.path.join(far, "home"))
+            os.makedirs(far)
+            try:
+                ssh_argv = lambda server: ["sh", "-c", sh + REMOTE_CMD]
+                there = os.path.join(far, "AiSafe", "cll")
+                flow("服务器：", "ssh://u@h" + src, any_default_dst("ssh://u@h" + src), there)
+                kept = b"".join(read_bytes(os.path.join(d, f)) for d, _, fs in os.walk(os.path.join(far, "home"))
+                                if "backup" not in d.split(os.sep) for f in fs)
+                ok("服务器上不留脚本和敏感词", b"def serve" not in kept and "words.dat" not in os.listdir(os.path.join(far, "home"))
+                   and not any(json.dumps(w)[1:-1].encode() in kept for w in words[:3]))
+                ok("本机记住服务器项目", "ssh://u@h:22" + there in [x["dst"] for x in list_states()])
+                ok("列出服务器目录", remote_call(("u", "h", 22), {"op": "dirs", "path": far})["dirs"] == ["AiSafe", "home"])
+                ok("服务器错误可读", raises(lambda: any_plan("ssh://u@h/none"), "没有这个副本"))
+                stop, many = threading.Event(), os.path.join(root, "many")
+                os.makedirs(many)
+                for i in range(2000):
+                    with open(os.path.join(many, "%d.php" % i), "w") as f:
+                        f.write("<?php\n$password = 'Many_%d';\n" % i)
+                ok("停止后服务器不留临时目录", raises(lambda: any_export(
+                    "ssh://u@h" + many, "ssh://u@h" + os.path.join(far, "AiSafe", "many"), cancel=stop,
+                    progress=lambda stage, i, n: stage == "脱敏" and stop.set()), "已停止") and os.listdir(os.path.dirname(there)) == ["cll"])
+                ssh_argv = lambda server: ["sh", "-c", "exit 97"]
+                ok("缺少 python3 时提示", raises(lambda: any_pending("ssh://u@h/x"), "Python 3.6"))
+                ssh_argv = lambda server: ["sh", "-c", "echo 'u@h: Permission denied (publickey).' >&2; exit 255"]
+                ok("登录失败时提示", raises(lambda: any_pending("ssh://u@h/x"), "免密"))
+            finally:
+                ssh_argv = real_argv
     finally:
         rmtree(root)
     print("全部通过" if not fails else "失败 %d 项" % len(fails))
@@ -1836,3 +2507,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+elif __name__ == "__asc_remote__":
+    serve()
