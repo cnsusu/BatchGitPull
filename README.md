@@ -199,3 +199,40 @@ BatchGitPull 的「服务器…」已内置同样的免密配置流程，只管�
 - 新建镜像仓库密钥。
 
 配置保存在 `%APPDATA%\K8sDeploy\config.json`。API Key 用 Windows DPAPI 加密，只有当前 Windows 用户能解密。Secret 的值只发送到集群，不保存在本机。自测命令：`python k8s_deploy.pyw --selftest`，它使用内置的模拟 API，不访问真实集群。
+
+## 附带工具：AI 安全副本（ai_safe_copy.pyw）
+
+让 AI 分析或重构代码，又不暴露密钥、数据库账号和 git 历史。双击 `ai_safe_copy.pyw`：
+
+1. **生成**：选源项目，点「生成安全副本」。默认生成到 `用户目录\AiSafe\项目名`，源项目只读不改。
+2. **使用**：只把副本目录交给 AI。副本里的 `AI_SAFE_COPY.md` 说明了占位符规则和未包含的文件，可以让 AI 先读它。
+3. **写回**：AI 改完后点「检查改动」，核对后点「写回选中」。密钥在本机还原后写入源项目，不会自动提交 git。
+
+处理方式：
+
+| 内容 | 处理 |
+|---|---|
+| `.git`、`.svn`、`.idea`、`Runtime`、`node_modules`、证书私钥、日志、SQL 导出、二进制、超过 2 MB 的文件等 | 不进副本。副本里是全新的 git 仓库，只有一个基线提交 |
+| `Conf`、`config`、`.env*`、`database.php` 等 | 严格脱敏：保留键名和结构，值换成占位符；无法解析的格式不进副本 |
+| 其他代码 | 识别密码、密钥、令牌、连接串、IP 等并替换；配置里出现过的密码在全项目范围内替换 |
+
+- 占位符形如 `__REDACTED_PWD_1a2b3c4d5e6f__`，同一个值的编号相同，行号与原文件一致。
+- 密钥放在其他目录时，填到「追加严格脱敏」；整个目录都不想给 AI 时，填到「追加排除」。多个用逗号分隔，可以是名称、通配符或相对路径。
+- 以下情况拒绝写回：原文件在生成副本后被改过、占位符被搬到别的文件或改坏、GBK 文件被转码。删除文件、机密值增减需要手动选中。
+- 写回前的原文件备份在 `%APPDATA%\AiSafeCopy\backup`，**含真实密钥**，确认无误后请自行删除。
+
+使用时注意：
+
+- AI 工具若能执行命令，仍可能按绝对路径读到源项目。要严格隔离，请在另一个没有源项目权限的 Windows 账户、虚拟机或容器里运行 AI，只放副本进去。
+- 规则识别无法保证 100%。首次使用请在「脱敏结果」里核对，并在副本里搜索几个已知密码。业务域名、手机号等不在识别范围内。
+- 曾经提交进 git 或已发给 AI 的密钥应视为已泄露，需要更换；本工具只避免继续暴露。
+
+命令行：
+
+```bat
+python ai_safe_copy.pyw --export E:\Git\cll D:\AiSafe\cll --strict Application/Pay --exclude download
+python ai_safe_copy.pyw --changes D:\AiSafe\cll
+python ai_safe_copy.pyw --apply D:\AiSafe\cll
+```
+
+`--apply` 只写回没有提示的改动，删除和有提示的改动要用 `--only 路径` 点名。自测命令：`python ai_safe_copy.pyw --selftest`，只使用临时目录。
