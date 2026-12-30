@@ -21,9 +21,11 @@ AiSafeCopy —— 给 AI 分析 / 重构用的「脱敏代码副本」生成与�
   5. 写回时在本机重新扫描源项目得到「占位符 -> 原值」，还原后写入；占位符跨文件出现、原文件已变化等情况一律拒绝。
   6. 自定义敏感词只存本机，出现在任何位置都强制替换；
   7. 服务器目录：把本脚本经 ssh 标准输入交给服务器的 python3（3.6+）在内存中运行，不安装任何文件。
-     脱敏、还原、写回都在服务器上完成，传回本机的只有统计和脱敏后的比对，原值不离开服务器。
+     脱敏、还原、写回都在服务器上完成，传回本机的只有统计和脱敏后的比对，原值不离开服务器；
+  8. 选了本地目录时走完整流程：按其仓库和分支克隆源码 → 脱敏 → 写回并提交、合并、推送 → 更新本地。
+     不强推、不切换分支、不丢弃修改；冲突停在合并状态，由人处理。
 
-本机只依赖 Python 3.10+ 标准库；在服务器上运行的部分须兼容 3.6。git 仅用于给副本建基线，没有也能用。
+本机只依赖 Python 3.10+ 标准库；在服务器上运行的部分须兼容 3.6。只做脱敏时没有 git 也能用。
 """
 
 import base64
@@ -38,12 +40,15 @@ import os
 import queue
 import re
 import secrets
+import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 
 APP_TITLE = "AI 安全副本"
@@ -173,6 +178,48 @@ def load_remotes():
 
 def save_remote(rec):
     write_json(remotes_path(), [rec] + [x for x in load_remotes() if x["dst"] != rec["dst"]][:49])
+
+
+FLOW_KEYS = ("local", "url", "branch", "src", "dst", "strict", "exclude")
+
+
+def flows_path():
+    return os.path.join(home_dir(), "flows.json")
+
+
+def load_flows():
+    """项目流程记录：本地目录 → 源码目录 → 脱敏目录。不含任何凭证。"""
+    try:
+        with open(flows_path(), encoding="utf-8") as f:
+            return [x for x in json.load(f) if isinstance(x, dict) and set(FLOW_KEYS) <= set(x)]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def save_flow(rec):
+    rec = dict(rec, time=int(datetime.datetime.now().timestamp()))
+    write_json(flows_path(), [rec] + [x for x in load_flows() if norm(x["local"]) != norm(rec["local"])])
+
+
+def remove_record(rec):
+    """只移除本机记录，不动任何项目文件。本机副本的记录是写回依据，不能移除。"""
+    flows, remotes = load_flows(), load_remotes()
+    write_json(flows_path(), [x for x in flows if not rec.get("local") or norm(x["local"]) != norm(rec["local"])])
+    write_json(remotes_path(), [x for x in remotes if x["dst"] != rec["dst"]])
+
+
+def list_records():
+    """[(显示名, 记录)]，最近使用的在前；没有本地目录的是只做脱敏的项目。"""
+    flows = load_flows()
+    used = {x["dst"] for x in flows}
+    recs = flows + [dict(x, local="", url="", branch="") for x in list_states() if x["dst"] not in used]
+    recs.sort(key=lambda x: x.get("time", 0), reverse=True)
+    names = [base_name(x["local"] or x["src"]) for x in recs]
+    return [(n if names.count(n) == 1 else "%s（%s）" % (n, x["local"] or x["src"]), x) for n, x in zip(names, recs)]
+
+
+def base_name(path):
+    return re.split(r"[/\\]", path.rstrip("/\\"))[-1].strip("~") or "project"
 
 
 # ---------------------------------------------------------------- 自定义敏感词
@@ -905,7 +952,7 @@ def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress
         raise ToolError("没有可导出的文件")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     tmp = tempfile.mkdtemp(prefix=os.path.basename(dst) + ".building-", dir=os.path.dirname(dst))
-    files, report, totals = {}, [], {}
+    files, report, totals, prev = {}, [], {}, load_state(dst) or {}
     try:
         for i, item in enumerate(proj.files):
             check_cancel(cancel)
@@ -951,7 +998,8 @@ def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress
             raise ToolError("无法写入副本目录")
         write_json(state_path(dst), {"src": src, "dst": dst, "strict": list(strict), "exclude": list(exclude),
                                      "time": int(datetime.datetime.now().timestamp()), "files": files,
-                                     "words": [word_hash(proj.key, w) for w in proj.words]})
+                                     "words": [word_hash(proj.key, w) for w in proj.words],
+                                     "written": prev.get("written", []) if prev.get("src") == src else []})
     finally:
         if os.path.isdir(tmp):
             rmtree(tmp)
@@ -1125,6 +1173,7 @@ def apply_changes(state, changes):
             if tmp and os.path.exists(tmp):
                 os.remove(tmp)
     if done:
+        state["written"] = sorted(set(state.get("written", ())) | set(done))  # 已写回、还没提交的文件
         write_json(state_path(dst), state)
     return done, failed, backup if os.path.isdir(backup) else ""
 
@@ -1156,6 +1205,302 @@ def internal_error(e):
     return "内部错误：%s（第 %s 行）" % (type(e).__name__, tb.tb_lineno if tb else "?")
 
 
+# ---------------------------------------------------------------- git（源码目录和本地目录）
+
+GIT_ERRORS = (
+    (("would be overwritten by merge", "commit your changes or stash them"), "有未提交的修改与远端改动冲突，请先提交"),
+    (("untracked working tree files would be overwritten",), "未跟踪的文件会被远端文件覆盖，请先移走"),
+    (("Not possible to fast-forward", "Diverging branches"), "与远端已分叉（有未推送的提交），请先合并并推送"),
+    (("not concluded your merge", "unmerged files"), "上次合并未完成，请先解决冲突并提交"),
+    (("Authentication failed", "could not read Username", "could not read Password", "terminal prompts disabled",
+      "error: 401"), "认证失败：这台机器上没有该仓库的 git 凭证，请先在上面手动拉取一次并保存凭证"),
+    (("error: 403", "Permission denied"), "没有权限访问该仓库（或目录不可写）"),
+    (("Repository not found", "does not appear to be a git repository"), "远端仓库不存在或地址错误"),
+    (("Host key verification failed",), "git 服务器的主机指纹未确认，请先在这台机器上手动连接一次"),
+    (("Could not resolve host",), "网络错误：无法解析 git 服务器域名"),
+    (("[remote rejected]", "pre-receive hook declined", "protected branch"), "远端拒绝了推送（受保护分支或服务端钩子）"),
+    (("[rejected]", "non-fast-forward", "fetch first"), "推送被拒绝：远端又有了新提交，请重试"),
+    (("Failed to connect", "timed out", "Connection refused", "unable to access", "RPC failed", "early EOF"),
+     "网络错误：无法连接 git 服务器或传输中断"),
+    (("not found in upstream", "couldn't find remote ref"), "远端不存在该分支"),
+    (("index.lock",), "仓库被其他 git 进程占用（或残留 index.lock）"),
+    (("dubious ownership",), "仓库目录的属主不是当前账号（需配置 safe.directory）"),
+    (("tell me who you are", "unable to auto-detect email", "empty ident"), "未配置提交者身份（git config user.name / user.email）"),
+)
+RE_GIT_URL = re.compile(r"^(?:(?:https?|ssh|git|file)://[^\s]+|[A-Za-z0-9_.\-]+@[A-Za-z0-9.\-]+:[^\s]+)$", re.I)
+RE_BAD_REF = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//|^/|/$|\.$|\.lock$|^-")
+
+
+def stop_tree(p):
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+        else:
+            os.killpg(p.pid, signal.SIGTERM)  # git clone 收到后会自行清理半成品目录
+            try:
+                p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+class Git(object):
+    """在一个仓库里执行 git。只用 clone / fetch / merge / add / commit / push，不改写历史，不丢弃任何修改。"""
+
+    def __init__(self, path, cancel=None, author=None):
+        self.path, self.cancel = path, cancel
+        self.env = {k: v for k, v in os.environ.items() if k not in (
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY")}
+        self.env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", LC_ALL="C", LANG="C", LANGUAGE="C",
+                        GIT_EDITOR="true", GIT_PAGER="cat")
+        for i, k in enumerate(("NAME", "EMAIL")):
+            if author and author[i]:
+                self.env["GIT_AUTHOR_" + k] = self.env["GIT_COMMITTER_" + k] = author[i]
+
+    def run(self, *args, **kw):
+        """返回 (退出码, 标准输出, 全部输出)。net=True 的网络操作可被停止。"""
+        data, net = kw.get("data"), kw.get("net")
+        if net:
+            check_cancel(self.cancel)
+        try:
+            p = subprocess.Popen(("git", "-c", "core.quotepath=false") + args, cwd=self.path, env=self.env,
+                                 stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW,
+                                 start_new_session=os.name == "posix")
+        except FileNotFoundError:
+            raise ToolError("没有安装 git（或目录不存在）")
+        except OSError:
+            raise ToolError("无法启动 git")
+        end = time.monotonic() + (3600 if net else 600)
+        while True:
+            try:
+                out, err = p.communicate(data, timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                data = None
+                late = time.monotonic() > end
+                if late or (net and self.cancel is not None and self.cancel.is_set()):
+                    stop_tree(p)
+                    if late:
+                        raise ToolError("git 执行超时，已终止")
+                    raise Cancelled("已停止")
+        out = out.decode("utf-8", "surrogateescape")
+        return p.returncode, out, out + "\n" + err.decode("utf-8", "replace")
+
+    def ask(self, *args):
+        rc, out, _ = self.run(*args)
+        return out.strip() if rc == 0 else ""
+
+    def names(self, *args):
+        rc, out, text = self.run(*args)
+        if rc:
+            raise ToolError(git_error(rc, text))
+        return [x for x in out.split("\0") if x]
+
+    def must(self, what, *args, **kw):
+        rc, out, text = self.run(*args, **kw)
+        if rc:
+            raise ToolError("%s：%s" % (what, git_error(rc, text)))
+        return out
+
+    def count(self, spec):
+        return int(self.ask("rev-list", "--count", spec) or 0)
+
+
+def git_error(rc, text):
+    for keys, msg in GIT_ERRORS:
+        if any(k.lower() in text.lower() for k in keys):
+            return msg
+    return "git 退出码 %s" % rc
+
+
+def clean_url(url):
+    """去掉地址里的凭证：https 的用户名也可能就是令牌，一并去掉。"""
+    return re.sub(r"^(https?://)[^/@\s]*@", r"\1", url.strip(), flags=re.I)
+
+
+def same_url(a, b):
+    def f(u):
+        u = clean_url(u).rstrip("/")
+        return u[:-4] if u.lower().endswith(".git") else u
+    return f(a) == f(b)
+
+
+def local_info(path):
+    """读取本地项目的仓库地址、分支和提交者。"""
+    if not os.path.isdir(path):
+        raise ToolError("本地目录不存在")
+    top = Git(path).ask("rev-parse", "--show-toplevel")
+    if not top:
+        raise ToolError("本地目录不是 git 仓库")
+    g = Git(os.path.normpath(top))
+    head = g.ask("symbolic-ref", "--short", "-q", "HEAD")
+    if not head:
+        raise ToolError("本地仓库不在任何分支上")
+    remote, ref = g.ask("config", "branch.%s.remote" % head), g.ask("config", "branch.%s.merge" % head)
+    if not remote or remote == "." or not ref.startswith("refs/heads/"):
+        raise ToolError("本地分支 %s 没有对应的远端分支，请先推送一次" % head)
+    url, branch = clean_url(g.ask("config", "remote.%s.url" % remote)), ref[len("refs/heads/"):]
+    return {"local": g.path, "url": url, "branch": branch, "author": [g.ask("config", "user.name"), g.ask("config", "user.email")],
+            "dirty": len(g.names("status", "--porcelain", "-z", "--untracked-files=no")), "ahead": g.count("@{u}..HEAD")}
+
+
+def pull_local(path, cancel=None, progress=None):
+    """本地目录拉取，只快进：不产生合并，也不动未提交的修改。"""
+    g = Git(local_info(path)["local"], cancel)
+    if progress:
+        progress("拉取到本地", 0, 0)
+    g.must("获取远端失败", "fetch", net=True)
+    n = g.count("HEAD..@{u}")
+    if n:
+        g.must("更新本地失败", "merge", "--ff-only", "@{u}")
+    return n
+
+
+def open_source(path, url, branch, cancel=None, author=None):
+    """确认源码目录就是该项目该分支的仓库；不会自动切换分支。"""
+    g = Git(path, cancel, author)
+    if not os.path.isdir(os.path.join(path, ".git")):
+        raise ToolError("源码目录不是 git 仓库，请先拉取源码")
+    head = g.ask("symbolic-ref", "--short", "-q", "HEAD")
+    if not g.ask("rev-parse", "--git-dir"):
+        rc, _, text = g.run("status", "--porcelain")
+        raise ToolError("无法读取源码目录：" + git_error(rc, text))
+    remote, ref = g.ask("config", "branch.%s.remote" % head), g.ask("config", "branch.%s.merge" % head)
+    if not same_url(g.ask("config", "remote.%s.url" % (remote or "origin")), url):
+        raise ToolError("源码目录是另一个仓库，请换一个目录")
+    if ref != "refs/heads/" + branch:
+        raise ToolError("源码目录的分支是 %s，本地是 %s，请换一个目录" % (head or "（无）", branch))
+    return g
+
+
+def sync_source(path, url, branch, cancel=None, progress=None):
+    """没有源码就克隆，已有就快进到远端最新。"""
+    progress = progress or (lambda *a: None)
+    path = os.path.abspath(os.path.expanduser(path))
+    if not RE_GIT_URL.match(url) or not branch or RE_BAD_REF.search(branch):
+        raise ToolError("仓库地址或分支名不受支持")
+    if not os.path.isdir(path) or not os.listdir(path):
+        parent = os.path.dirname(path)
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError as e:
+            raise ToolError("无法创建目录：%s" % (e.strerror or "未知错误"))
+        progress("克隆源码", 0, 0)
+        g = Git(parent, cancel)
+        g.must("克隆失败", "clone", "-q", "--branch", branch, "--", url, path, net=True)
+        return {"src": path, "text": "已克隆"}
+    g = open_source(path, url, branch, cancel)
+    progress("更新源码", 0, 0)
+    g.must("获取远端失败", "fetch", net=True)
+    n = g.count("HEAD..@{u}")
+    if n:
+        g.must("更新源码失败", "merge", "--ff-only", "@{u}")
+    return {"src": path, "text": "已更新 %d 个提交" % n if n else "已是最新"}
+
+
+def apply_wanted(dst, want, words=(), cancel=None, progress=None, strict=False):
+    """重新计算计划，只写用户看过的那一版。strict=True 时有一个不能写就全部不写。"""
+    state, changes = plan(dst, cancel, progress, words)
+    want = {x[0]: list(x[1:]) for x in want}
+    picked = [c for c in changes if c.rel in want]
+    for c in picked:
+        if [c.kind, c.note, c.copy_hash] != want[c.rel] and not c.error:
+            c.error = "副本在检查后又有变化，请重新检查"
+    lost = [(rel, "改动已不存在，请重新检查") for rel in want if rel not in {c.rel for c in changes}]
+    if strict:
+        bad = [(c.rel, c.error) for c in picked if c.error] + lost
+        if bad:
+            raise ToolError("以下改动不能写回，未做任何修改：\n" + "\n".join("%s：%s" % x for x in bad[:20]))
+    done, failed, backup = apply_changes(state, picked)
+    return state, done, failed + lost, backup
+
+
+def commit_push(dst, want, message, url, branch, author, words=(), cancel=None, progress=None):
+    """写回选中的改动 → 提交 → 合并远端 → 推送。冲突时停在合并状态，等人处理后再次执行即可继续。"""
+    step = progress or (lambda *a: None)
+    dst = os.path.abspath(os.path.expanduser(dst))
+    state = load_state(dst)
+    if not state:
+        raise ToolError("没有这个副本的记录，请重新生成")
+    g = open_source(state["src"], url, branch, cancel, author)
+
+    def conflicts():
+        return sorted({x.split("\t", 1)[-1] for x in g.names("ls-files", "-u", "-z")})
+
+    def result(text, files=()):
+        return {"src": state["src"], "text": text, "conflicts": list(files)[:200], "done": done, "backup": backup}
+    done, backup, notes = [], "", []
+    if g.ask("rev-parse", "-q", "--verify", "MERGE_HEAD"):
+        left = conflicts()
+        if left:
+            return result("合并冲突尚未解决", left)
+        if "leftover conflict marker" in g.run("diff", "--cached", "--check")[1]:
+            raise ToolError("合并结果里还有冲突标记，请处理后再试")
+        g.must("完成合并失败", "commit", "--no-edit")
+        notes.append("已完成合并")
+    written = set(state.get("written", ()))
+    if (want or written) and not message.strip():
+        raise ToolError("请填写提交说明")
+    other = set(g.names("diff", "--cached", "--name-only", "--no-renames", "-z")) - written
+    if other:
+        raise ToolError("源码目录里有其他已暂存的改动，请先处理")
+    step("获取远端", 0, 0)
+    g.must("获取远端失败，未做任何修改", "fetch", net=True)  # 先确认凭证和网络可用，再写源码
+    if want:
+        state, done, failed, backup = apply_wanted(dst, want, words, cancel, progress, True)
+        if failed:
+            raise ToolError("部分文件写入失败，未提交：\n" + "\n".join("%s：%s" % x for x in failed[:20]))
+        written = set(state["written"])
+    if written:
+        step("提交", 0, 0)
+        ignored = set()
+        rc, out, _ = g.run("check-ignore", "-z", "--stdin", data="\0".join(sorted(written)).encode("utf-8", "surrogateescape"))
+        if rc == 0:
+            ignored = {x for x in out.split("\0") if x}
+        tracked = set(g.names("ls-files", "-z"))
+        paths = [x for x in sorted(written - ignored) if x in tracked or os.path.lexists(os.path.join(g.path, *x.split("/")))]
+        for i in range(0, len(paths), 100):
+            g.must("暂存失败", "--literal-pathspecs", "add", "-A", "--", *paths[i:i + 100])
+        if g.names("diff", "--cached", "--name-only", "-z"):
+            g.must("提交失败", "commit", "-q", "-F", "-", data=(message.strip() + "\n").encode("utf-8"))
+            notes.append("已提交 %d 个文件" % len(paths))
+        if ignored:
+            notes.append("%d 个文件被 .gitignore 忽略，未提交" % len(ignored))
+        state["written"] = []
+        write_json(state_path(dst), state)
+    head = "，".join(notes) + "；" if notes else ""
+    merged = False
+    for attempt in range(3):
+        try:
+            if attempt:
+                g.must("获取远端失败", "fetch", net=True)
+            if g.count("HEAD..@{u}"):
+                step("合并远端", 0, 0)
+                rc, _, text = g.run("merge", "--no-edit", "@{u}")
+                if rc:
+                    left = conflicts()
+                    if left:
+                        return result(head + "与远端改动冲突，尚未推送", left)
+                    raise ToolError("合并远端失败：" + git_error(rc, text))
+                merged = True
+            n = g.count("@{u}..HEAD")
+            if not n:
+                return result(head + "没有需要推送的提交")
+            step("推送", 0, 0)
+            rc, _, text = g.run("push", g.ask("config", "branch.%s.remote" % g.ask("symbolic-ref", "--short", "HEAD")),
+                                "HEAD:refs/heads/" + branch, net=True)
+        except ToolError as e:
+            raise type(e)(head + str(e))
+        if rc == 0:
+            return result(head + ("已合并远端更新，" if merged else "") + "已推送 %d 个提交" % n)
+        if not any(k in text for k in ("fetch first", "non-fast-forward")):
+            break
+    raise ToolError(head + "推送失败：" + git_error(rc, text))
+
+
 # ---------------------------------------------------------------- 服务器端（经 ssh 在远端内存中运行）
 
 MARK = "\x1eASC "
@@ -1172,7 +1517,7 @@ def list_dirs(path):
         names = sorted(e.name for e in os.scandir(path) if e.is_dir())
     except OSError as e:
         raise ToolError("无法打开目录：%s" % (e.strerror or "未知错误"))
-    return {"path": path, "dirs": names[:2000]}
+    return {"path": path, "dirs": names[:2000], "own": os.path.exists(os.path.join(path, ".git"))}
 
 
 def serve():
@@ -1202,20 +1547,17 @@ def serve():
             out = pending(req["dst"])
         elif op == "export":
             out = export(req["src"], req["dst"], req["strict"], req["exclude"], req["discard"], cancel, progress, words)
-        else:
+        elif op == "sync":
+            out = sync_source(req["src"], req["url"], req["branch"], cancel, progress)
+        elif op == "commit":
+            out = commit_push(req["dst"], req["changes"], req["message"], req["url"], req["branch"], req["author"],
+                              words, cancel, progress)
+        elif op == "plan":
             state, changes = plan(req["dst"], cancel, progress, words)
-            if op == "plan":
-                out = {"src": state["src"], "dst": state["dst"], "changes": [
-                    [c.rel, c.kind, c.error, c.note, c.copy_hash, clip(c.diff())] for c in changes]}
-            else:
-                # 重新计算计划，只写用户看过的那一版
-                want = {x[0]: x[1:] for x in req["changes"]}
-                picked = [c for c in changes if c.rel in want]
-                for c in picked:
-                    if [c.kind, c.note, c.copy_hash] != want[c.rel] and not c.error:
-                        c.error = "副本在检查后又有变化，请重新检查"
-                out = list(apply_changes(state, picked))
-                out[1] += [(rel, "改动已不存在") for rel in want if rel not in {c.rel for c in changes}]
+            out = {"src": state["src"], "dst": state["dst"], "changes": [
+                [c.rel, c.kind, c.error, c.note, c.copy_hash, clip(c.diff())] for c in changes]}
+        else:
+            out = apply_wanted(req["dst"], req["changes"], words, cancel, progress)[1:]
         send({"ok": out})
     except BrokenPipeError:
         pass
@@ -1435,8 +1777,45 @@ def any_apply(state, changes, progress=None):
     if not is_remote(state["dst"]):
         return apply_changes(state, changes)
     server, path = parse_loc(state["dst"])
-    return remote_call(server, {"op": "apply", "dst": path, "words": load_words(), "changes": [
-        [c.rel, c.kind, c.note, c.copy_hash] for c in changes]}, None, progress)
+    return remote_call(server, {"op": "apply", "dst": path, "words": load_words(), "changes": wanted(changes)}, None, progress)
+
+
+def wanted(changes):
+    return [[c.rel, c.kind, c.note, c.copy_hash] for c in changes]
+
+
+def any_sync(src, info, cancel=None, progress=None):
+    """按本地项目的仓库地址和分支，在源码目录克隆或更新。"""
+    if not is_remote(src):
+        return sync_source(src, info["url"], info["branch"], cancel, progress)
+    server, path = parse_loc(src)
+    r = remote_call(server, {"op": "sync", "src": path, "url": info["url"], "branch": info["branch"]}, cancel, progress)
+    r["src"] = format_loc(server, r["src"])
+    return r
+
+
+def any_commit(dst, changes, message, info, cancel=None, progress=None):
+    want = wanted(changes)
+    if not is_remote(dst):
+        return commit_push(dst, want, message, info["url"], info["branch"], info["author"], load_words(), cancel, progress)
+    server, path = parse_loc(dst)
+    r = remote_call(server, {"op": "commit", "dst": path, "changes": want, "message": message, "url": info["url"],
+                             "branch": info["branch"], "author": info["author"], "words": load_words()}, cancel, progress)
+    r["src"] = format_loc(server, r["src"])
+    return r
+
+
+def open_terminal(loc):
+    """打开一个已进入该目录的终端，用来处理冲突。"""
+    flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+    if not is_remote(loc):
+        subprocess.Popen(["cmd.exe"] if os.name == "nt" else ["x-terminal-emulator"], cwd=loc, creationflags=flags)
+        return
+    server, path = parse_loc(loc)
+    argv = ssh_argv(server)
+    argv[argv.index("-T")] = "-t"
+    argv[-1] = "cd %s && git status; exec \"${SHELL:-sh}\" -l" % shlex.quote(path)
+    subprocess.Popen((["x-terminal-emulator", "-e"] if os.name != "nt" else []) + argv, creationflags=flags)
 
 
 # ---- 界面样式：四个工具各带一份相同的副本（须能单独复制运行），改动时同步替换整段 ----
@@ -1684,30 +2063,46 @@ class App(object):
         form.columnconfigure(1, weight=1)
         self.var_src, self.var_dst = tk.StringVar(), tk.StringVar()
         self.var_strict, self.var_exclude = tk.StringVar(), tk.StringVar()
-        ttk.Label(form, text="源项目：").grid(row=0, column=0, sticky="e", **pad)
-        self.cb_src = ttk.Combobox(form, textvariable=self.var_src)
-        self.cb_src.grid(row=0, column=1, sticky="we", **pad)
-        self.cb_src.bind("<<ComboboxSelected>>", self.on_recent)
-        ttk.Button(form, text="浏览…", command=self.browse_src).grid(row=0, column=2, **pad)
-        ttk.Button(form, text="服务器…", command=self.browse_remote).grid(row=0, column=3, **pad)
-        ttk.Label(form, text="副本目录：").grid(row=1, column=0, sticky="e", **pad)
-        ttk.Entry(form, textvariable=self.var_dst).grid(row=1, column=1, sticky="we", **pad)
-        ttk.Button(form, text="浏览…", command=self.browse_dst).grid(row=1, column=2, **pad)
-        ttk.Label(form, text="追加严格脱敏：").grid(row=2, column=0, sticky="e", **pad)
-        ttk.Entry(form, textvariable=self.var_strict).grid(row=2, column=1, columnspan=3, sticky="we", **pad)
-        ttk.Label(form, text="追加排除：").grid(row=3, column=0, sticky="e", **pad)
-        ttk.Entry(form, textvariable=self.var_exclude).grid(row=3, column=1, columnspan=3, sticky="we", **pad)
+        self.var_local, self.var_repo = tk.StringVar(), tk.StringVar()
+        self.info, self.own = {}, set()
+
+        def label(row, text):
+            ttk.Label(form, text=text).grid(row=row, column=0, sticky="e", **pad)
+        label(0, "项目：")
+        self.cb_rec = ttk.Combobox(form, state="readonly")
+        self.cb_rec.grid(row=0, column=1, sticky="we", **pad)
+        self.cb_rec.bind("<<ComboboxSelected>>", self.on_record)
+        ttk.Button(form, text="新建", command=self.new_record).grid(row=0, column=2, **pad)
+        ttk.Button(form, text="移除", command=self.drop_record).grid(row=0, column=3, **pad)
+        label(1, "本地目录：")
+        ttk.Entry(form, textvariable=self.var_local, state="readonly").grid(row=1, column=1, sticky="we", **pad)
+        ttk.Button(form, text="浏览…", command=self.browse_local).grid(row=1, column=2, **pad)
+        ttk.Label(form, textvariable=self.var_repo).grid(row=2, column=1, columnspan=3, sticky="w", **pad)
+        label(3, "源码目录：")
+        ttk.Entry(form, textvariable=self.var_src).grid(row=3, column=1, sticky="we", **pad)
+        ttk.Button(form, text="浏览…", command=self.browse_src).grid(row=3, column=2, **pad)
+        ttk.Button(form, text="服务器…", command=lambda: self.browse_remote(self.var_src)).grid(row=3, column=3, **pad)
+        label(4, "脱敏目录：")
+        ttk.Entry(form, textvariable=self.var_dst).grid(row=4, column=1, sticky="we", **pad)
+        ttk.Button(form, text="浏览…", command=self.browse_dst).grid(row=4, column=2, **pad)
+        ttk.Button(form, text="服务器…", command=lambda: self.browse_remote(self.var_dst)).grid(row=4, column=3, **pad)
+        label(5, "追加严格脱敏：")
+        ttk.Entry(form, textvariable=self.var_strict).grid(row=5, column=1, columnspan=3, sticky="we", **pad)
+        label(6, "追加排除：")
+        ttk.Entry(form, textvariable=self.var_exclude).grid(row=6, column=1, columnspan=3, sticky="we", **pad)
         bar = ttk.Frame(form)
-        bar.grid(row=4, column=0, columnspan=4, sticky="we", **pad)
-        self.btn_export = ttk.Button(bar, text="生成安全副本", style="Primary.TButton", command=self.on_export)
-        self.btn_export.pack(side="left")
-        self.btn_plan = ttk.Button(bar, text="检查改动", command=self.on_plan)
-        self.btn_plan.pack(side="left", padx=(px(8), 0))
+        bar.grid(row=7, column=0, columnspan=4, sticky="we", **pad)
+        self.btn_sync = ttk.Button(bar, text="1 拉取源码", command=self.on_sync)
+        self.btn_export = ttk.Button(bar, text="2 生成脱敏副本", command=self.on_export)
+        self.btn_plan = ttk.Button(bar, text="3 检查改动", command=self.on_plan)
+        self.btn_commit = ttk.Button(bar, text="4 提交并推送", command=self.on_commit)
+        self.btn_pull = ttk.Button(bar, text="5 更新本地", command=self.on_pull)
         self.btn_stop = ttk.Button(bar, text="停止", command=self.cancel.set, state="disabled")
-        self.btn_stop.pack(side="left", padx=(px(8), 0))
-        ttk.Button(bar, text="敏感词…", command=self.edit_words).pack(side="left", padx=(px(8), 0))
-        ttk.Button(bar, text="复制副本路径", command=self.copy_dst).pack(side="right")
-        ttk.Button(bar, text="打开副本目录", command=self.open_dst).pack(side="right", padx=(0, px(8)))
+        for i, b in enumerate((self.btn_sync, self.btn_export, self.btn_plan, self.btn_commit, self.btn_pull, self.btn_stop)):
+            b.pack(side="left", padx=(px(8) if i else 0, 0))
+        ttk.Button(bar, text="复制脱敏路径", command=self.copy_dst).pack(side="right")
+        ttk.Button(bar, text="打开脱敏目录", command=self.open_dst).pack(side="right", padx=(0, px(8)))
+        ttk.Button(bar, text="敏感词…", command=self.edit_words).pack(side="right", padx=(0, px(8)))
 
         pf = ttk.Frame(root)
         pf.pack(fill="x", **outer)
@@ -1734,7 +2129,7 @@ class App(object):
         self.nb.add(t2, text="改动写回")
         head = ttk.Frame(t2)
         head.pack(fill="x", pady=px(6))
-        self.btn_apply = ttk.Button(head, text="写回选中", style="Primary.TButton", command=self.on_apply)
+        self.btn_apply = ttk.Button(head, text="写回选中", command=self.on_apply)
         self.btn_apply.pack(side="left")
         ttk.Button(head, text="选中可直接写回的", command=self.select_clean).pack(side="left", padx=(px(8), 0))
         panes = ttk.PanedWindow(t2, orient="vertical")
@@ -1756,7 +2151,8 @@ class App(object):
         self.txt.tag_configure("del", foreground="#cf222e")
         self.txt.tag_configure("pos", foreground="#0969da")
 
-        self.load_recent()
+        self.load_records()
+        self.set_buttons()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(80, self.poll)
 
@@ -1790,35 +2186,134 @@ class App(object):
         tree.pack(fill="both", expand=True)
         return tree
 
-    # -- 目录
-    def load_recent(self):
-        self.recent = list_states()
-        self.cb_src["values"] = [s["src"] for s in self.recent]
-        if self.recent and not self.var_src.get():
-            self.cb_src.current(0)
-            self.on_recent()
+    # -- 项目记录
+    def load_records(self, keep=False):
+        """keep=True：只刷新下拉列表并指向当前项目，不改动已填内容。"""
+        self.records = list_records()
+        self.cb_rec["values"] = [n for n, _ in self.records]
+        if keep:
+            for i, (_, x) in enumerate(self.records):
+                if x["dst"] == self.var_dst.get() and x["local"] == self.var_local.get():
+                    self.cb_rec.current(i)
+                    return
+            self.cb_rec.set("")
+        elif self.records:
+            self.cb_rec.current(0)
+            self.on_record()
 
-    def on_recent(self, _=None):
-        i = self.cb_src.current()
-        if 0 <= i < len(self.recent):
-            s = self.recent[i]
-            self.var_dst.set(s["dst"])
-            self.var_strict.set(", ".join(s["strict"]))
-            self.var_exclude.set(", ".join(s["exclude"]))
+    def on_record(self, _=None):
+        if self.busy:
+            return
+        rec = self.records[self.cb_rec.current()][1]
+        self.fill(rec)
+        self.var_status.set("就绪")
+
+    def fill(self, rec):
+        self.info = {k: rec.get(k, "") for k in ("local", "url", "branch")}
+        self.var_local.set(rec.get("local", ""))
+        self.show_repo()
+        self.var_src.set(rec.get("src", ""))
+        self.var_dst.set(rec.get("dst", ""))
+        self.var_strict.set(", ".join(rec.get("strict", ())))
+        self.var_exclude.set(", ".join(rec.get("exclude", ())))
+        self.report = []
+        self.fill_report()
+        self.set_changes(None, [])
+        self.set_buttons()
+
+    def show_repo(self):
+        self.var_repo.set("%s    %s" % (self.info["url"], self.info["branch"]) if self.info.get("url") else "")
+
+    def new_record(self):
+        if not self.busy:
+            self.cb_rec.set("")
+            self.fill({})
+
+    def drop_record(self):
+        from tkinter import messagebox
+        i = self.cb_rec.current()
+        if self.busy or i < 0:
+            return
+        name, rec = self.records[i]
+        if not rec["local"] and not is_remote(rec["dst"]):
+            self.var_status.set("本机副本的记录用于写回，不能移除")
+        elif messagebox.askyesno(APP_TITLE, "移除记录「%s」？不会删除任何项目文件。" % name, parent=self.root):
+            remove_record(rec)
+            self.cb_rec.set("")
+            self.fill({})
+            self.load_records()
+
+    def save_record(self):
+        """有本地目录的项目按项目记录保存；其余沿用副本自己的记录。"""
+        if self.var_local.get() and self.var_src.get().strip() and self.var_dst.get().strip():
+            save_flow({"local": self.var_local.get(), "url": self.info.get("url", ""), "branch": self.info.get("branch", ""),
+                       "src": self.var_src.get().strip(), "dst": self.var_dst.get().strip(),
+                       "strict": split_names(self.var_strict.get()), "exclude": split_names(self.var_exclude.get())})
+        self.load_records(True)
+
+    def browse_local(self):
+        from tkinter import filedialog
+        if self.busy:
+            return
+        d = filedialog.askdirectory(parent=self.root, title="选择本地目录")
+        if d:
+            self.run(lambda p: local_info(os.path.normpath(d)), self.local_chosen)
+
+    def local_chosen(self, info):
+        for i, (_, x) in enumerate(self.records):
+            if x["local"] and norm(x["local"]) == norm(info["local"]):  # 做过的项目直接打开原记录
+                self.cb_rec.current(i)
+                self.fill(x)
+                break
+        else:
+            self.cb_rec.set("")
+            flows = load_flows()
+            name = base_name(info["local"])
+
+            def beside(key):
+                """沿用上一个项目的上级目录；重名时加序号。"""
+                base = re.sub(r"[/\\][^/\\]*$", "", flows[0][key]) + ("/" if is_remote(flows[0][key]) else os.sep)
+                used, n = {x[key] for x in flows}, 1
+                while base + name + ("-%d" % n if n > 1 else "") in used:
+                    n += 1
+                return base + name + ("-%d" % n if n > 1 else "")
+            self.fill({"local": info["local"], "src": beside("src") if flows else "", "dst": beside("dst") if flows else ""})
+        self.use_info(info)
+        self.set_buttons()
+        self.var_status.set(self.local_note(info) or "就绪")
+
+    def use_info(self, info):
+        self.info = info
+        self.show_repo()
+
+    @staticmethod
+    def local_note(info):
+        parts = ["%d 个未提交的改动" % info["dirty"]] * bool(info["dirty"]) + ["%d 个未推送的提交" % info["ahead"]] * bool(info["ahead"])
+        return "本地有 %s，不在服务器源码中" % "、".join(parts) if parts else ""
+
+    def picked_dir(self, var, d):
+        """填入选中的目录；有本地项目时在其下用项目名建目录。"""
+        name = base_name(self.var_local.get()) if self.var_local.get() else ""
+        if name and base_name(d) != name and d not in self.own:
+            d = d.rstrip("/\\") + ("/" if is_remote(d) else os.sep) + name
+        var.set(d)
+        if var is self.var_src and (not self.var_dst.get().strip() or not name):
+            self.var_dst.set(any_default_dst(d))
 
     def browse_src(self):
-        from tkinter import filedialog
-        d = filedialog.askdirectory(parent=self.root, title="选择源项目")
-        if d:
-            d = os.path.normpath(d)
-            self.var_src.set(d)
-            self.var_dst.set(default_dst(d))
+        self.browse_dir(self.var_src, "选择源码目录")
 
     def browse_dst(self):
+        self.browse_dir(self.var_dst, "选择脱敏目录")
+
+    def browse_dir(self, var, title):
         from tkinter import filedialog
-        d = filedialog.askdirectory(parent=self.root, title="选择副本目录")
+        d = filedialog.askdirectory(parent=self.root, title=title)
         if d:
-            self.var_dst.set(os.path.normpath(d))
+            d = os.path.normpath(d)
+            if os.path.exists(os.path.join(d, ".git")):
+                self.own.add(d)
+            self.picked_dir(var, d)
 
     def open_dst(self):
         d = self.var_dst.get().strip()
@@ -1886,13 +2381,14 @@ class App(object):
         win.grab_set()
         txt.focus_set()
 
-    def browse_remote(self):
+    def browse_remote(self, target):
         tk, ttk, px = self.tk, self.ttk, self.px
         if self.busy:
             return
         try:
             hosts = load_hosts()
-            now = parse_loc(self.var_src.get()) if is_remote(self.var_src.get()) else None
+            loc = next((v for v in (target.get(), self.var_src.get()) if is_remote(v)), "")
+            now = parse_loc(loc) if loc else None
         except ToolError as e:
             self.show_error(str(e))
             return
@@ -1921,10 +2417,12 @@ class App(object):
         servers = [h[0] for h in hosts]
         cb.current(servers.index(now[0]) if now and now[0] in servers else 0)
         if now and now[0] in servers:
-            var.set(now[1])
+            var.set(now[1].rstrip("/").rsplit("/", 1)[0] or "/")
 
         def shown(r):
             if win.winfo_exists():
+                if r["own"]:
+                    self.own.add(format_loc(servers[cb.current()], r["path"]))
                 var.set(r["path"])
                 lst.delete(0, "end")
                 lst.insert("end", "..", *r["dirs"])
@@ -1945,8 +2443,7 @@ class App(object):
                 self.show_error("目录须以 / 或 ~ 开头", win)
                 return
             loc = format_loc(servers[cb.current()], path)
-            self.var_src.set(loc)
-            self.var_dst.set(any_default_dst(loc))
+            self.picked_dir(target, loc)
             win.destroy()
 
         def switch(_=None):
@@ -1989,6 +2486,9 @@ class App(object):
     def set_buttons(self):
         for b in (self.btn_export, self.btn_plan, self.btn_apply):
             b.configure(state="disabled" if self.busy else "normal")
+        for b in (self.btn_sync, self.btn_commit, self.btn_pull):  # 需要本地目录提供仓库和分支
+            b.configure(state="disabled" if self.busy or not self.var_local.get() else "normal")
+        self.cb_rec.configure(state="disabled" if self.busy else "readonly")
         self.btn_stop.configure(state="normal" if self.busy else "disabled")
 
     def poll(self):
@@ -2021,14 +2521,123 @@ class App(object):
         else:
             self.root.destroy()
 
+    def taken(self, key, loc):
+        """目录已被另一个项目使用时提示，避免互相覆盖。"""
+        me = self.var_local.get()
+        for x in load_flows():
+            if x[key] == loc and norm(x["local"]) != norm(me or "."):
+                self.show_error("该目录已用于项目「%s」，请换一个目录" % base_name(x["local"]))
+                return True
+        return False
+
+    # -- 源码与本地
+    def on_sync(self):
+        src, local = self.var_src.get().strip(), self.var_local.get()
+        if not src:
+            self.var_status.set("请选择源码目录")
+            return
+        if self.taken("src", src):
+            return
+
+        def work(p):
+            info = local_info(local)
+            return info, any_sync(src, info, self.cancel, p)
+
+        def done(r):
+            self.use_info(r[0])
+            self.var_src.set(r[1]["src"])
+            if not self.var_dst.get().strip():
+                self.var_dst.set(any_default_dst(r[1]["src"]))
+            self.save_record()
+            note = self.local_note(r[0])
+            self.var_status.set("源码%s%s" % (r[1]["text"], "；" + note if note else ""))
+        self.run(work, done)
+
+    def on_pull(self):
+        local = self.var_local.get()
+
+        def done(n):
+            self.save_record()
+            self.var_status.set("本地已更新 %d 个提交" % n if n else "本地已是最新")
+        self.run(lambda p: pull_local(local, self.cancel, p), done)
+
+    def on_commit(self):
+        """每次都重新检查，避免漏掉上次检查之后的改动；没变的文件沿用原来的勾选。"""
+        chosen = set(self.tree_c.selection())
+        seen = {(c.rel, c.kind, c.note, c.copy_hash): str(i) in chosen for i, c in enumerate(self.changes)}
+
+        def ready():
+            self.tree_c.selection_set([str(i) for i, c in enumerate(self.changes) if seen.get(
+                (c.rel, c.kind, c.note, c.copy_hash), not c.error and not c.note)])
+            self.commit_dialog()
+        self.on_plan(ready)
+
+    def commit_dialog(self):
+        ttk, tk, px = self.ttk, self.tk, self.px
+        picked = [self.changes[int(i)] for i in self.tree_c.selection()]
+        picked = [c for c in picked if not c.error]
+        win = self.popup("提交并推送", 600, 420)
+        ttk.Label(win, text="提交说明：").pack(anchor="w", padx=self.gap, pady=(self.gap, px(3)))
+        card = card_frame(win)
+        card.pack(fill="x", padx=self.gap)
+        txt = tk.Text(card, height=4, wrap="word", font="TkTextFont", undo=True)
+        txt.pack(fill="x")
+        ttk.Label(win, text="写回的改动 %d / %d：" % (len(picked), len(self.changes))).pack(
+            anchor="w", padx=self.gap, pady=(px(8), px(3)))
+        bar = ttk.Frame(win)
+        bar.pack(side="bottom", fill="x", padx=self.gap, pady=self.gap)
+        card = card_frame(win)
+        card.pack(fill="both", expand=True, padx=self.gap)
+        lst = tk.Listbox(card, activestyle="none", borderwidth=0, highlightthickness=0)
+        sb = ttk.Scrollbar(card, command=lst.yview)
+        lst.configure(yscrollcommand=auto_scroll(sb, lst, side="right", fill="y"))
+        lst.pack(fill="both", expand=True)
+        lst.insert("end", *["%s  %s%s" % (c.kind, c.rel, "（%s）" % c.note if c.note else "") for c in picked])
+        dst, local = self.state["dst"], self.var_local.get()
+
+        def go():
+            message = txt.get("1.0", "end").strip()
+            if picked and not message:
+                self.show_error("请填写提交说明", win)
+                return
+            win.destroy()
+
+            def work(p):
+                info = local_info(local)
+                return info, any_commit(dst, picked, message, info, self.cancel, p)
+            self.run(work, self.committed)
+        ttk.Button(bar, text="提交并推送", style="Primary.TButton", command=go).pack(side="right")
+        ttk.Button(bar, text="取消", command=win.destroy).pack(side="right", padx=(0, px(8)))
+        win.grab_set()
+        txt.focus_set()
+
+    def committed(self, r):
+        from tkinter import messagebox
+        info, r = r
+        self.use_info(info)
+        self.save_record()
+        done = set(r["done"])
+        self.set_changes(self.state, [c for c in self.changes if c.rel not in done])
+        self.var_status.set(r["text"])
+        if r["conflicts"] and messagebox.askyesno(
+                APP_TITLE, "%s：\n\n%s\n\n解决并 git add 后，再点「提交并推送」继续。\n现在打开源码目录的终端？" % (
+                    r["text"], "\n".join(r["conflicts"][:15])), icon="warning", parent=self.root):
+            try:
+                open_terminal(r["src"])
+            except (OSError, ToolError):
+                self.show_error("无法打开终端")
+
     # -- 生成
     def on_export(self):
         from tkinter import messagebox
         src, dst = self.var_src.get().strip(), self.var_dst.get().strip()
         if not src or not dst:
-            self.var_status.set("请选择源项目和副本目录")
+            self.var_status.set("请选择源码目录和脱敏目录")
             return
         strict, exclude = split_names(self.var_strict.get()), split_names(self.var_exclude.get())
+
+        if self.taken("dst", dst):
+            return
 
         def start(n):
             if n and not messagebox.askyesno(APP_TITLE, "副本里有 %d 个尚未写回的改动，确定丢弃？" % n,
@@ -2043,9 +2652,9 @@ class App(object):
         self.report += [(rel, "未包含", why) for rel, why in sorted(r["skipped"])]
         self.fill_report()
         self.set_changes(None, [])
-        self.load_recent()
-        self.nb.select(0)
         self.var_dst.set(r["dst"])
+        self.save_record()
+        self.nb.select(0)
         self.var_status.set("已生成 %d 个文件，复查通过%s%s" % (r["files"], words_text(r), "" if r["git"] else "；未能建立 git 基线"))
 
     def fill_report(self):
@@ -2056,12 +2665,18 @@ class App(object):
                 self.tree_r.insert("", "end", values=row)
 
     # -- 写回
-    def on_plan(self):
+    def on_plan(self, then=None):
         dst = self.var_dst.get().strip()
+
+        def done(r):
+            self.planned(*r)
+            if then:
+                then()
         if dst:
-            self.run(lambda p: any_plan(dst, self.cancel, p), lambda r: self.planned(*r))
+            self.run(lambda p: any_plan(dst, self.cancel, p), done)
 
     def planned(self, state, changes):
+        self.var_dst.set(state["dst"])
         self.set_changes(state, changes)
         self.nb.select(1)
         self.var_status.set("共 %d 个改动" % len(changes))
@@ -2441,6 +3056,102 @@ $pem = "%s";
             st = f.read()
         ok("状态文件不含敏感词", not any(json.dumps(w)[1:-1].encode() in st or w.encode() in st for w in words[:3]))
 
+        def git_flow(tag, prefix, code, safe):
+            """本地 → 克隆源码 → 脱敏 → 提交合并推送 → 更新本地；远端用临时 bare 仓库。"""
+            top = os.path.join(root, "git" + str(len(prefix)))
+            bare, local, mate = (os.path.join(top, x) for x in ("demo.git", "demo", "mate"))
+            os.makedirs(top)
+            url = "file://" + ("/" if os.name == "nt" else "") + bare.replace(os.sep, "/")
+
+            def sh_git(cwd, *args):
+                subprocess.run([git, "-c", "commit.gpgsign=false"] + list(args), cwd=cwd, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+
+            def write(base, rel, text):
+                with open(os.path.join(base, rel), "w", encoding="utf-8", newline="\n") as f:
+                    f.write(text)
+
+            def read(base, rel):
+                return read_bytes(os.path.join(base, rel)).decode("utf-8")
+
+            def swap(rel, a, b):
+                write(safe, rel, read(safe, rel).replace(a, b))
+
+            def mate_push(rel, text):
+                sh_git(mate, "pull", "-q")
+                write(mate, rel, text)
+                sh_git(mate, "add", "-A")
+                sh_git(mate, "commit", "-q", "-m", "mate")
+                sh_git(mate, "push", "-q")
+            sh_git(top, "init", "-q", "--bare", bare)
+            sh_git(top, "clone", "-q", url, local)
+            for k, v in (("user.name", "me"), ("user.email", "me@localhost"), ("core.autocrlf", "false")):
+                sh_git(local, "config", k, v)
+            sh_git(local, "checkout", "-q", "-b", "dev")
+            php = "<?php\n$password = 'Flow#Pw_77';\n$a = 1;\n"
+            write(local, "a.php", php)
+            write(local, "b.php", "<?php\n$b = 1;\n")
+            write(local, ".gitignore", "*.tmp\n")
+            sh_git(local, "add", "-A")
+            sh_git(local, "commit", "-q", "-m", "init")
+            ok(tag + "没有远端分支时提示", raises(lambda: local_info(local), "远端分支"))
+            sh_git(local, "push", "-q", "-u", "origin", "dev")
+            sh_git(top, "clone", "-q", "-b", "dev", url, mate)
+            sh_git(mate, "config", "user.name", "mate")
+            sh_git(mate, "config", "user.email", "mate@localhost")
+            info = local_info(local)
+            ok(tag + "读取仓库地址和分支", info["url"] == url and info["branch"] == "dev" and info["author"][0] == "me")
+            s_loc, d_loc = prefix + code, prefix + safe
+            ok(tag + "首次克隆", any_sync(s_loc, info)["text"] == "已克隆" and read(code, "a.php") == php)
+            ok(tag + "再次执行为最新", any_sync(s_loc, info)["text"] == "已是最新")
+            ok(tag + "分支不符时拒绝", raises(lambda: any_sync(s_loc, dict(info, branch="main")), "分支是 dev"))
+            ok(tag + "仓库不符时拒绝", raises(lambda: any_sync(s_loc, dict(info, url="https://h/x.git")), "另一个仓库"))
+            any_export(s_loc, d_loc)
+            ok(tag + "副本已脱敏", "Flow#Pw_77" not in read(safe, "a.php"))
+            swap("a.php", "$a = 1", "$a = 2")
+            write(safe, "x.tmp", "x")
+            write(safe, "new.php", "<?php\n")
+            mate_push("b.php", "<?php\n$b = 2;\n")
+            _, ch = any_plan(d_loc)
+            ok(tag + "没有提交说明时拒绝", raises(lambda: any_commit(d_loc, ch, " ", info), "提交说明"))
+            res = any_commit(d_loc, ch, "改 a", info)
+            ok(tag + "提交并合并远端 " + res["text"], "已合并远端更新" in res["text"] and "已推送" in res["text"] and "忽略" in res["text"]
+               and len(res["done"]) == 3)
+            ok(tag + "更新本地后密钥和双方改动都在", pull_local(local) > 0 and read(local, "a.php") == php.replace("$a = 1", "$a = 2")
+               and "$b = 2" in read(local, "b.php") and os.path.exists(os.path.join(local, "new.php")))
+            who = Git(local).ask("log", "-1", "--no-merges", "--author=me", "--format=%an|%s")
+            ok(tag + "提交者与说明", who == "me|改 a")
+
+            any_sync(s_loc, info)
+            any_export(s_loc, d_loc, discard=True)
+            swap("b.php", "$b = 2", "$b = 3")
+            mate_push("b.php", "<?php\n$b = 4;\n")
+            res = any_commit(d_loc, any_plan(d_loc)[1], "改 b", info)
+            ok(tag + "冲突时不推送并列出文件", res["conflicts"] == ["b.php"] and "尚未推送" in res["text"])
+            ok(tag + "未解决时再次提示", any_commit(d_loc, [], "", info)["conflicts"] == ["b.php"])
+            sh_git(code, "add", "b.php")
+            ok(tag + "残留冲突标记时拒绝", raises(lambda: any_commit(d_loc, [], "", info), "冲突标记"))
+            write(code, "b.php", "<?php\n$b = 5;\n")
+            sh_git(code, "add", "b.php")
+            ok(tag + "解决后继续推送", "已推送" in any_commit(d_loc, [], "", info)["text"])
+            write(local, "a.php", "local edit")
+            ok(tag + "更新本地不动未提交修改", pull_local(local) > 0 and read(local, "a.php") == "local edit"
+               and "$b = 5" in read(local, "b.php"))
+            any_sync(s_loc, info)
+            any_export(s_loc, d_loc, discard=True)
+            swap("b.php", "$b = 5", "$b = 6")
+            _, ch = any_plan(d_loc)
+            os.rename(bare, bare + ".off")
+            before = read(code, "b.php")
+            ok(tag + "连不上远端时不写源码", raises(lambda: any_commit(d_loc, ch, "x", info), "未做任何修改")
+               and read(code, "b.php") == before)
+            os.rename(bare + ".off", bare)
+            save_flow(dict(info, src=s_loc, dst=d_loc, strict=[], exclude=[]))
+        ok("地址去凭证", clean_url("https://tok:pw@h/a.git") == "https://h/a.git" and clean_url("git@h:a/b.git") == "git@h:a/b.git")
+        if git:
+            git_flow("本机流程：", "", os.path.join(root, "code", "demo"), os.path.join(root, "safe2", "demo"))
+            ok("记录以项目名显示", [n for n, x in list_records() if x["local"]] == ["demo"])
+
         # 服务器：用本机 sh 代替 ssh，其余与真实流程一致
         ok("地址解析", parse_loc("ssh://root@10.0.0.1:2222/~/a") == (("root", "10.0.0.1", 2222), "~/a")
            and parse_loc("ssh://u@[::1]/srv/x") == (("u", "::1", 22), "/srv/x")
@@ -2473,6 +3184,9 @@ $pem = "%s";
                 ok("停止后服务器不留临时目录", raises(lambda: any_export(
                     "ssh://u@h" + many, "ssh://u@h" + os.path.join(far, "AiSafe", "many"), cancel=stop,
                     progress=lambda stage, i, n: stage == "脱敏" and stop.set()), "已停止") and os.listdir(os.path.dirname(there)) == ["cll"])
+                ssh_argv = lambda server: ["sh", "-c", sh + REMOTE_CMD]
+                if git:
+                    git_flow("服务器流程：", "ssh://u@h", os.path.join(far, "code", "demo"), os.path.join(far, "safe", "demo"))
                 ssh_argv = lambda server: ["sh", "-c", "exit 97"]
                 ok("缺少 python3 时提示", raises(lambda: any_pending("ssh://u@h/x"), "Python 3.6"))
                 ssh_argv = lambda server: ["sh", "-c", "echo 'u@h: Permission denied (publickey).' >&2; exit 255"]
