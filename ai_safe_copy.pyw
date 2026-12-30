@@ -79,6 +79,12 @@ THIRD = ("vendor", "vendors", "bower_components", "third_party", "third-party", 
          "pdf.js", "pdf.worker.js", "composer.lock", "installed.json", "installed.php", "package-lock.json",
          "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "go.sum", "poetry.lock", "gemfile.lock", "cargo.lock")
 SCOPES = (("all", "全项目（第三方库除外）"), ("conf", "仅 Conf 目录"))
+# 全项目脱敏时可选的文件类型；没列出的扩展名都归「其他」
+TYPES = (("php", ".php", ("php", "inc", "phtml")), ("go", ".go", ("go",)), ("java", ".java", ("java",)), ("py", ".py", ("py",)),
+         ("js", ".js", ("js", "mjs", "cjs", "jsx")), ("ts", ".ts", ("ts", "tsx")), ("vue", ".vue", ("vue",)),
+         ("html", ".html", ("html", "htm")), ("json", ".json", ("json",)), ("other", "其他", ()))
+ALL_TYPES = tuple(t[0] for t in TYPES)
+TYPE_OF = {e: t[0] for t in TYPES for e in t[2]}
 
 CODE_EXT = {"php", "inc", "phtml", "js", "mjs", "cjs", "ts", "json", "go", "java", "py", "cs", "kt", "dart", "rb", "lua"}
 HASH_COMMENT = {"php", "inc", "phtml", "py", "rb"}
@@ -948,10 +954,11 @@ def check_cancel(cancel):
 class Project(object):
     """对源项目的一次只读扫描；导出和写回共用，保证两边得到同样的占位符。"""
 
-    def __init__(self, src, strict=(), exclude=(), cancel=None, progress=None, words=(), scope="all"):
+    def __init__(self, src, strict=(), exclude=(), cancel=None, progress=None, words=(), scope="all", types=ALL_TYPES):
         self.src = os.path.abspath(src)
         self.strict = tuple(strict)
         self.scope = scope
+        self.types = set(types)
         self.exclude = EXCLUDE + tuple(exclude)
         self.cancel = cancel
         self.progress = progress or (lambda *a: None)
@@ -968,7 +975,9 @@ class Project(object):
         third = match_any(rel, THIRD)
         if not third and match_any(rel, STRICT):
             return "strict"
-        return "skip" if self.scope == "conf" else "third" if third else "code"
+        if self.scope == "conf" or TYPE_OF.get(ext_of(rel), "other") not in self.types:
+            return "skip"
+        return "third" if third else "code"
 
     def _load(self, path):
         raw = read_bytes(path)
@@ -1089,16 +1098,19 @@ def verify_copy(root, proj):
     return bad
 
 
-def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress=None, words=(), scope="all"):
+def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress=None, words=(), scope="all",
+           types=ALL_TYPES):
     if scope not in dict(SCOPES):
         raise ToolError("脱敏范围不正确")
+    if not types or set(types) - set(ALL_TYPES):
+        raise ToolError("文件类型不正确")
     src, dst = os.path.abspath(os.path.expanduser(src)), os.path.abspath(os.path.expanduser(dst))
     check_paths(src, dst)
     if os.path.isdir(dst) and os.listdir(dst) and not discard:
         n = len(diff_copy(dst, load_state(dst)))
         if n:
             raise ToolError("副本里有 %d 个尚未写回的改动" % n)
-    proj = Project(src, strict, exclude, cancel, progress, words, scope)
+    proj = Project(src, strict, exclude, cancel, progress, words, scope, types)
     if not proj.files:
         raise ToolError("没有可导出的文件")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -1147,7 +1159,8 @@ def export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress
             if old:
                 os.rename(old, dst)
             raise ToolError("无法写入副本目录")
-        write_json(state_path(dst), {"src": src, "dst": dst, "strict": list(strict), "exclude": list(exclude), "scope": scope,
+        write_json(state_path(dst), {"src": src, "dst": dst, "strict": list(strict), "exclude": list(exclude),
+                                     "scope": scope, "types": list(types),
                                      "time": int(datetime.datetime.now().timestamp()), "files": files,
                                      "words": [word_hash(proj.key, w) for w in proj.words],
                                      "written": prev.get("written", []) if prev.get("src") == src else []})
@@ -1224,7 +1237,8 @@ def plan(dst, cancel=None, progress=None, words=()):
     # 只用生成副本时的那些词，之后新增的词不影响已有副本写回
     words = [w for w in words if word_hash(key, w) in used]
     lost = len(used) - len(words)
-    proj = Project(src, state["strict"], state["exclude"], cancel, progress, words, state.get("scope", "all"))
+    proj = Project(src, state["strict"], state["exclude"], cancel, progress, words, state.get("scope", "all"),
+                   state.get("types", ALL_TYPES))
     meta = {f[0]: f for f in proj.files}
     for c in changes:
         check_cancel(cancel)
@@ -1723,7 +1737,8 @@ def serve():
         elif op == "delete":
             out = delete_copy(req["dst"], req["seen"])
         elif op == "export":
-            out = export(req["src"], req["dst"], req["strict"], req["exclude"], req["discard"], cancel, progress, words, req["scope"])
+            out = export(req["src"], req["dst"], req["strict"], req["exclude"], req["discard"], cancel, progress, words, req["scope"],
+                         req["types"])
         elif op == "sync":
             out = sync_source(req["src"], req["url"], req["branch"], cancel, progress)
         elif op == "commit":
@@ -1933,15 +1948,17 @@ def any_delete(dst, seen):
     return remote_call(server, {"op": "delete", "dst": path, "seen": seen})
 
 
-def any_export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress=None, scope="all"):
+def any_export(src, dst, strict=(), exclude=(), discard=False, cancel=None, progress=None, scope="all",
+               types=ALL_TYPES):
     words = load_words()
     if not is_remote(src) and not is_remote(dst):
-        return export(src, dst, strict, exclude, discard, cancel, progress, words, scope)
+        return export(src, dst, strict, exclude, discard, cancel, progress, words, scope, types)
     if not (is_remote(src) and is_remote(dst)) or parse_loc(src)[0] != parse_loc(dst)[0]:
         raise ToolError("源项目和副本目录必须在同一台机器上")
     server, src_path = parse_loc(src)
     r = remote_call(server, {"op": "export", "src": src_path, "dst": parse_loc(dst)[1], "strict": list(strict),
-                             "exclude": list(exclude), "discard": discard, "words": words, "scope": scope}, cancel, progress)
+                             "exclude": list(exclude), "discard": discard, "words": words, "scope": scope,
+                             "types": list(types)}, cancel, progress)
     r["dst"] = format_loc(server, r["dst"])
     return r
 
@@ -2262,12 +2279,21 @@ class App(object):
         box = ttk.Frame(form)
         box.grid(row=6, column=1, columnspan=2, sticky="w", **pad)
         for i, (k, text) in enumerate(SCOPES):
-            ttk.Radiobutton(box, text=text, value=k, variable=self.var_scope).pack(side="left", padx=(px(16) if i else 0, 0))
-        for row, text, var in ((7, "追加严格脱敏：", self.var_strict), (8, "追加排除：", self.var_exclude)):
+            ttk.Radiobutton(box, text=text, value=k, variable=self.var_scope, command=self.set_buttons).pack(side="left", padx=(px(16) if i else 0, 0))
+        ttk.Label(form, text="文件类型：").grid(row=7, column=0, sticky="e", **pad)
+        box = ttk.Frame(form)
+        box.grid(row=7, column=1, columnspan=2, sticky="w", **pad)
+        self.var_types, self.chk_types = {}, []
+        for i, (k, text, _) in enumerate(TYPES):
+            self.var_types[k] = tk.BooleanVar(value=True)
+            c = ttk.Checkbutton(box, text=text, variable=self.var_types[k])
+            c.pack(side="left", padx=(px(12) if i else 0, 0))
+            self.chk_types.append(c)
+        for row, text, var in ((8, "追加严格脱敏：", self.var_strict), (9, "追加排除：", self.var_exclude)):
             ttk.Label(form, text=text).grid(row=row, column=0, sticky="e", **pad)
             ttk.Entry(form, textvariable=var).grid(row=row, column=1, columnspan=2, sticky="we", **pad)
         bar = ttk.Frame(form)
-        bar.grid(row=9, column=0, columnspan=3, sticky="we", **pad)
+        bar.grid(row=10, column=0, columnspan=3, sticky="we", **pad)
         self.btn_sync = ttk.Button(bar, text="1 拉取源码", command=self.on_sync)
         self.btn_export = ttk.Button(bar, text="2 生成脱敏副本", command=self.on_export)
         self.btn_plan = ttk.Button(bar, text="3 检查改动", command=self.on_plan)
@@ -2369,6 +2395,8 @@ class App(object):
         self.rec = rec
         self.show_dirs()
         self.var_scope.set(rec.get("scope", "all") if rec else "all")
+        for k, var in self.var_types.items():
+            var.set(k in rec.get("types", ALL_TYPES) if rec else True)
         self.var_strict.set(", ".join(rec["strict"]) if rec else "")
         self.var_exclude.set(", ".join(rec["exclude"]) if rec else "")
         self.report = []
@@ -2393,9 +2421,13 @@ class App(object):
         except ToolError:
             return {"server": "", "src": rec["src"], "dst": rec["dst"]}
 
+    def picked_types(self):
+        return [k for k in ALL_TYPES if self.var_types[k].get()]
+
     def save_record(self, **new):
         if self.rec:
-            self.rec.update(new, scope=self.var_scope.get(), strict=split_names(self.var_strict.get()),
+            self.rec.update(new, scope=self.var_scope.get(), types=self.picked_types(),
+                            strict=split_names(self.var_strict.get()),
                             exclude=split_names(self.var_exclude.get()))
             save_flow(self.rec)
             self.show_dirs()
@@ -2715,6 +2747,8 @@ class App(object):
         for b in (self.btn_sync, self.btn_export, self.btn_plan, self.btn_commit, self.btn_pull, self.btn_apply, self.btn_copy,
                   self.btn_delete):
             b.configure(state="disabled" if self.busy or not self.rec else "normal")
+        for c in self.chk_types:
+            c.configure(state="normal" if self.var_scope.get() == "all" else "disabled")
         self.btn_stop.configure(state="normal" if self.busy else "disabled")
 
     def poll(self):
@@ -2841,14 +2875,19 @@ class App(object):
         from tkinter import messagebox
         src, dst = self.rec["src"], self.rec["dst"]
         strict, exclude = split_names(self.var_strict.get()), split_names(self.var_exclude.get())
-        scope = self.var_scope.get()
+        scope, types = self.var_scope.get(), self.picked_types()
+        if scope == "conf":
+            types = list(ALL_TYPES)  # 仅 Conf 目录时文件类型不起作用
+        elif not types:
+            self.var_status.set("请至少选择一种文件类型")
+            return
 
         def start(n):
             if n and not messagebox.askyesno(APP_TITLE, "副本里有 %d 个尚未写回的改动，确定丢弃？" % n,
                                              default="no", icon="warning", parent=self.root):
                 self.var_status.set("就绪")
                 return
-            self.run(lambda p: any_export(src, dst, strict, exclude, bool(n), self.cancel, p, scope), self.exported)
+            self.run(lambda p: any_export(src, dst, strict, exclude, bool(n), self.cancel, p, scope, types), self.exported)
         self.run(lambda p: any_pending(dst), start)
 
     def on_delete(self):
@@ -2961,6 +3000,7 @@ def cli(argv):
     g.add_argument("--apply", metavar="副本目录", help="还原密钥并写回源项目")
     g.add_argument("--set-words", metavar="清单文件", help="用文件内容（每行一个，- 为标准输入）替换本机敏感词清单")
     ap.add_argument("--scope", choices=[k for k, _ in SCOPES], default="all", help="脱敏范围：all 全项目（第三方库除外），conf 仅配置目录")
+    ap.add_argument("--types", default=",".join(ALL_TYPES), help="全项目脱敏时处理的文件类型，逗号分隔，默认全部：%(default)s")
     ap.add_argument("--strict", default="", help="追加严格脱敏的目录或文件，逗号分隔")
     ap.add_argument("--exclude", default="", help="追加排除的目录或文件，逗号分隔")
     ap.add_argument("--discard", action="store_true", help="丢弃副本里未写回的改动")
@@ -2979,7 +3019,8 @@ def cli(argv):
                 ap.error("--export 最多两个参数")
             src = a.export[0]
             r = any_export(src, a.export[1] if len(a.export) > 1 else any_default_dst(src), split_names(a.strict),
-                       split_names(a.exclude), a.discard, scope=a.scope)
+                       split_names(a.exclude), a.discard, scope=a.scope,
+                       types=[x.lstrip(".").lower() for x in split_names(a.types)])
             for rel, how, counts in r["report"]:
                 print("[%s] %s  %s" % (how, rel, counts_text(counts)))
             for rel, why in sorted(r["skipped"]):
@@ -3298,6 +3339,22 @@ return array(
         with open(os.path.join(base, "App", "Conf", "config.php"), encoding="utf-8") as f:
             t = f.read()
         ok("仅 Conf 目录：写回还原", "'A' => 2" in t and "Cf#Shared-85" in t and "REDACTED" not in t)
+        put2("App/hard.go", "package a\nvar password = \"goPw_87\"\n// Rule-Word\n")
+        put2("App/hard.sh", "PASSWORD=shPw_88\n")
+        put2("App/Conf/app.ini", "password = iniPw_89\n")
+        export(base, out2, discard=True, words=rule, types=["php"])
+        ok("文件类型：只处理选中的，配置和敏感词不受影响", "hardPw_84" not in text2("App/Hard.php") and "goPw_87" in text2("App/hard.go")
+           and "shPw_88" in text2("App/hard.sh") and "iniPw_89" not in text2("App/Conf/app.ini")
+           and "Rule-Word" not in text2("App/hard.go"))
+        with open(os.path.join(out2, "App", "hard.go"), "ab") as f:
+            f.write(b"// x\n")
+        ch = plan(out2, words=rule)[1]
+        ok("写回沿用副本的文件类型", len(ch) == 1 and not ch[0].error)
+        export(base, out2, discard=True, words=rule, types=["go", "other"])
+        ok("文件类型：多选与其他", "hardPw_84" in text2("App/Hard.php") and "goPw_87" not in text2("App/hard.go")
+           and "shPw_88" not in text2("App/hard.sh"))
+        ok("文件类型不正确时拒绝", raises(lambda: export(base, out2, types=[]), "文件类型") and raises(
+            lambda: export(base, out2, types=["exe"]), "文件类型"))
         ok("脱敏范围不正确时拒绝", raises(lambda: export(base, out2, scope="x"), "范围"))
 
         # 敏感词

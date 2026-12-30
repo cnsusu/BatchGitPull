@@ -230,6 +230,8 @@ BatchGitPull 的「服务器…」已内置同样的免密配置流程，只管�
 - **全项目（第三方库除外）**：默认，处理方式见下表。
 - **仅 Conf 目录**：只处理下表的配置目录和文件，以及「追加严格脱敏」里填的内容；其他代码只替换自定义敏感词。**写死在业务代码里的密码、手机号等会原样留在副本里**，配置里的密码在别处出现也不替换。
 
+「文件类型」可多选，默认全选，只在全项目脱敏时起作用，没列出的扩展名归「其他」。**取消勾选的类型不脱敏**，只替换自定义敏感词，里面的密码会原样留在副本里；配置目录和配置文件不受此项影响，始终脱敏。
+
 处理方式：
 
 | 内容 | 处理 |
@@ -275,6 +277,7 @@ BatchGitPull 的「服务器…」已内置同样的免密配置流程，只管�
 ```bat
 python ai_safe_copy.pyw --export E:\Git\cll D:\AiSafe\cll --strict Application/Pay --exclude download
 python ai_safe_copy.pyw --export E:\Git\cll D:\AiSafe\cll --scope conf
+python ai_safe_copy.pyw --export E:\Git\cll D:\AiSafe\cll --types php,go,java
 python ai_safe_copy.pyw --changes D:\AiSafe\cll
 python ai_safe_copy.pyw --apply D:\AiSafe\cll
 python ai_safe_copy.pyw --set-words D:\words.txt
