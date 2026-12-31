@@ -16,6 +16,8 @@ SshKeyManage —— 一键给多台 Linux 服务器配置 SSH 免密登录（Win
 只依赖 Python 标准库 + Windows 自带 OpenSSH（ssh.exe / ssh-keygen.exe）。
 密码只在内存中使用一次，通过 SSH_ASKPASS 交给 ssh，不落盘、不写日志、不出现在命令行。
 服务器记录按 IP + 端口保存在 %APPDATA%\\SshKeyManage\\hosts.json（不含密码）。
+
+隧道（ssh -R）：把服务器的 127.0.0.1:端口 转发到本机能访问的地址，规则保存在同目录 tunnels.json。
 """
 
 import json
@@ -41,6 +43,13 @@ MARK_BEGIN = "# >>> SshKeyManage BEGIN (managed by ssh_key_manage.pyw, do not ed
 MARK_END = "# <<< SshKeyManage END <<<"
 SSH_TIMEOUT = 40
 CHECK_JOBS = 4
+
+TN_STOP = "未启动"
+TN_CONN = "连接中"
+TN_OK = "已连接"
+TN_RETRY = "重连中"
+TN_FAIL = "失败"
+TN_RETRY_MIN, TN_RETRY_MAX = 5, 60   # 断线重连间隔（秒），逐次加倍
 
 ST_NONE = "未部署"
 ST_OK = "免密正常"
@@ -339,6 +348,7 @@ echo SSHKM_REMOVED
 # ---------------------------------------------------------------------------
 
 ERROR_RULES = [
+    (("remote port forwarding failed",), "服务器端口已被占用，或服务器禁止端口转发"),
     (("REMOTE HOST IDENTIFICATION HAS CHANGED", "Host key verification failed"),
      "服务器主机指纹与本机记录不一致（服务器重装过，或存在中间人）。确认是自己的服务器后，点「清除旧指纹」再重试"),
     (("no matching host key type",), "服务器 SSH 版本过旧，新版 OpenSSH 默认拒绝其主机密钥。请勾选「兼容旧服务器」后重试"),
@@ -645,6 +655,222 @@ class Store:
     def sync_config(self):
         with self.lock:
             write_ssh_config([h for h in self.hosts.values() if h["deployed"]])
+
+
+# ---------------------------------------------------------------------------
+# 隧道：服务器 127.0.0.1:端口 -> 本机能访问的目标地址（ssh -R），每条规则一个 ssh 进程
+# ---------------------------------------------------------------------------
+
+# 不用 -N：远端 echo 能执行，说明转发已建立（ExitOnForwardFailure）；本程序异常退出时 stdin 关闭，
+# cat 随之结束，ssh 不会残留。同时记下服务器端 sshd 进程，断线重连时用来清理仍占着端口的旧连接。
+TUNNEL_CMD = 'echo "SSHKM_TUNNEL_OK $PPID $(LC_ALL=C ps -o lstart= -p $PPID)"; exec cat'
+RE_TUNNEL_OK = re.compile(r"^SSHKM_TUNNEL_OK(?: (\d+) +([A-Za-z0-9: ]+?))?\s*$")
+
+
+def tunnel_key(server, rport):
+    return f"{server}|{int(rport)}"
+
+
+def tunnel_target(t):
+    return f"[{t['host']}]:{t['port']}" if ":" in t["host"] else f"{t['host']}:{t['port']}"
+
+
+def validate_tunnel(server, rport, host, port, remark=""):
+    host = str(host).strip()
+    if not server:
+        raise KmError("请选择服务器")
+    if not RE_HOST.match(host):
+        raise KmError("目标地址格式不正确")
+    nums = []
+    for name, v in (("服务器端口", rport), ("目标端口", port)):
+        try:
+            v = int(str(v).strip())
+        except ValueError:
+            raise KmError(f"{name}必须是数字")
+        if not 1 <= v <= 65535:
+            raise KmError(f"{name}范围 1-65535")
+        nums.append(v)
+    return {"server": str(server), "rport": nums[0], "host": host, "port": nums[1], "remark": clean_remark(remark)}
+
+
+def tunnel_args(h, t):
+    """服务器端只监听 127.0.0.1，不对外网开放。"""
+    return [find_tool("ssh"), *ssh_common(h), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+            "-i", key_path(h.get("legacy")), "-o", "ExitOnForwardFailure=yes",
+            "-R", f"127.0.0.1:{t['rport']}:{tunnel_target(t)}", f"{h['user']}@{h['ip']}", TUNNEL_CMD]
+
+
+def stale_script(pid, started):
+    """只结束启动时间一致的 sshd 进程，避免进程号被复用时误杀。"""
+    return f"""case "$(ps -o comm= -p {pid})" in sshd*) ;; *) exit 0;; esac
+if [ "$(LC_ALL=C ps -o lstart= -p {pid} | tr -s ' ')" = '{" ".join(started.split())}' ]; then kill {pid} && echo SSHKM_KILLED; fi
+"""
+
+
+class Tunnels:
+    """规则保存与后台连接。emit(kind, data) 由工作线程调用，只往界面队列里塞事件。"""
+
+    def __init__(self, store, path=None, emit=lambda kind, data: None):
+        self.store, self.emit = store, emit
+        self.path = path or os.path.join(os.path.dirname(store.path), "tunnels.json")
+        self.lock = threading.RLock()
+        self.items = {}
+        self.runs = {}       # key -> {"stop": Event, "proc": Popen|None, "status": str, "message": str}
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                rows = json.load(f).get("tunnels")
+        except (OSError, ValueError, AttributeError):
+            rows = None
+        for r in rows if isinstance(rows, list) else []:
+            try:
+                t = validate_tunnel(r["server"], r["rport"], r["host"], r["port"], r.get("remark"))
+            except (KmError, KeyError, TypeError, AttributeError):
+                continue
+            self.items[tunnel_key(t["server"], t["rport"])] = t
+
+    def save(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"tunnels": list(self.items.values())}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, self.path)
+
+    def all(self):
+        with self.lock:
+            return [(k, dict(t), self.state(k)) for k, t in sorted(
+                self.items.items(), key=lambda x: (x[1]["server"], x[1]["rport"]))]
+
+    def of_server(self, server):
+        with self.lock:
+            return [k for k, t in self.items.items() if t["server"] == server]
+
+    def state(self, key):
+        with self.lock:
+            r = self.runs.get(key)
+            return (r["status"], r["message"]) if r else (TN_STOP, "")
+
+    def active(self, key=None):
+        with self.lock:
+            keys = [k for k, r in self.runs.items() if r["status"] in (TN_CONN, TN_OK, TN_RETRY)]
+            return keys if key is None else key in keys
+
+    def upsert(self, *args):
+        """按服务器 + 服务器端口新增或更新。"""
+        t = validate_tunnel(*args)
+        key = tunnel_key(t["server"], t["rport"])
+        with self.lock:
+            if self.active(key) and any(t[k] != self.items[key][k] for k in ("host", "port")):
+                raise KmError("该隧道正在运行，请先停止")
+            self.items[key] = t
+            self.save()
+        return key
+
+    def delete(self, key):
+        self.stop(key)
+        with self.lock:
+            self.items.pop(key, None)
+            self.runs.pop(key, None)
+            self.save()
+
+    def start(self, key):
+        with self.lock:
+            if self.active(key) or key not in self.items:
+                return
+            r = self.runs[key] = {"stop": threading.Event(), "proc": None, "status": TN_CONN, "message": ""}
+            t = dict(self.items[key])
+        threading.Thread(target=self._run, args=(r, t), daemon=True).start()
+
+    def stop(self, key):
+        with self.lock:
+            r = self.runs.get(key)
+            if not r:
+                return
+            r["stop"].set()
+            r.update(status=TN_STOP, message="")
+            p = r["proc"]
+        if p and p.poll() is None:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+
+    def stop_all(self):
+        for k in self.active():
+            self.stop(k)
+
+    def _set(self, r, status, message):
+        with self.lock:
+            if r["stop"].is_set():
+                return
+            r.update(status=status, message=message)
+        self.emit("tunnel", None)
+
+    def _run(self, r, t):
+        tag = f"[隧道 {t['server']} {t['rport']}→{tunnel_target(t)}]"
+        log = lambda s: self.emit("log", f"{tag} {s}")  # noqa: E731
+        try:
+            self._loop(r, t, log)
+        except Exception as e:   # 兜底：工作线程异常不能让界面一直显示「连接中」
+            self._set(r, TN_FAIL, str(e))
+            log(f"失败：{e}")
+
+    def _loop(self, r, t, log):
+        stop, peer, connected, delay = r["stop"], None, False, TN_RETRY_MIN
+        while not stop.is_set():
+            h = self.store.get(t["server"])
+            if not h:
+                raise KmError("服务器记录不存在")
+            if peer:
+                rc, out = ssh_key(h, stale_script(*peer))
+                if "SSHKM_KILLED" in out:
+                    log("已清理服务器上断线残留的旧连接")
+                if rc == 0:
+                    peer = None
+                if stop.is_set():
+                    return
+            with self.lock:   # 与 stop() 互斥，避免停止后又启动出新进程
+                if stop.is_set():
+                    return
+                p = r["proc"] = subprocess.Popen(
+                    tunnel_args(h, t), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    creationflags=CREATE_NO_WINDOW)
+            tail, noted, up = [], {}, False
+            for raw in p.stdout:
+                line = _decode(raw).strip()
+                m = RE_TUNNEL_OK.match(line)
+                if m:
+                    up = connected = True
+                    delay = TN_RETRY_MIN
+                    peer = (m.group(1), m.group(2)) if m.group(1) else None
+                    try:
+                        socket.create_connection((t["host"], t["port"]), 5).close()
+                        msg = "隧道已建立"
+                    except OSError:
+                        msg = f"隧道已建立，但本机连不上 {tunnel_target(t)}"
+                    self._set(r, TN_OK, msg)
+                    if not stop.is_set():
+                        log(msg)
+                elif line:
+                    tail = (tail + [line])[-30:]
+                    if up and time.time() - noted.get(line, 0) > 60:   # 目标连不上时每次访问都会报，限频
+                        noted[line] = time.time()
+                        log(line)
+            p.wait()
+            p.stdin.close()
+            p.stdout.close()
+            if stop.is_set():
+                return
+            out = "\n".join(tail)
+            msg = "连接已断开" if up and not out else classify(out, "key")
+            fatal = "Permission denied" in out or "Host key verification failed" in out
+            if fatal or not connected:   # 首次就连不上、或密钥/指纹有问题时不反复重试，避免被 fail2ban 封禁
+                self._set(r, TN_FAIL, msg)
+                log(f"失败：{msg}" + (f"\n    {raw_tail(out)}".replace("\n", "\n    ") if out else ""))
+                return
+            self._set(r, TN_RETRY, msg)
+            log(f"{msg}，{delay} 秒后重连")
+            stop.wait(delay)
+            delay = min(delay * 2, TN_RETRY_MAX)
 
 
 # ---------------------------------------------------------------------------
@@ -960,6 +1186,133 @@ def auto_scroll(sb, widget, **pack_opts):
     return set_
 
 
+class TunnelDialog:
+    COLS = (("server", "服务器", 230), ("rport", "服务器端口", 90), ("target", "目标地址", 180), ("remark", "备注", 120),
+            ("status", "状态", 80), ("message", "说明", 260))
+
+    def __init__(self, app):
+        self.app, self.tunnels = app, app.tunnels
+        px, pad = app.px, app.gap
+        win = self.win = tk.Toplevel(app.root)
+        win.title("隧道")
+        win.transient(app.root)
+        w, h = min(px(1040), win.winfo_screenwidth() - px(32)), min(px(520), win.winfo_screenheight() - px(100))
+        x = app.root.winfo_rootx() + (app.root.winfo_width() - w) // 2
+        y = app.root.winfo_rooty() + (app.root.winfo_height() - h) // 2
+        win.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+        win.minsize(min(px(820), w), min(px(380), h))
+
+        form = ttk.Frame(win)
+        form.pack(fill="x", padx=pad - 6, pady=(pad, 0))
+        self.v_server, self.v_rport, self.v_host = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.v_port, self.v_remark = tk.StringVar(), tk.StringVar()
+        self.servers = {self.server_name(s): host_key(s["ip"], s["port"]) for s in app.store.all()}
+        for i, (label, var, width) in enumerate((
+                ("服务器", self.v_server, 24), ("服务器端口", self.v_rport, 8), ("目标地址", self.v_host, 16),
+                ("目标端口", self.v_port, 8), ("备注(可空)", self.v_remark, 14))):
+            form.columnconfigure(i, weight=width)
+            ttk.Label(form, text=label).grid(row=0, column=i, padx=6, sticky="w")
+            e = (ttk.Combobox(form, textvariable=var, values=list(self.servers), state="readonly", width=5) if i == 0
+                 else ttk.Entry(form, textvariable=var, width=5))
+            e.grid(row=1, column=i, padx=6, pady=(4, 0), sticky="ew")
+            e.bind("<Return>", lambda _e: self.save())
+        ttk.Button(form, text="保存", style="Primary.TButton", command=self.save).grid(
+            row=1, column=5, padx=6, pady=(4, 0))
+        picked = app.tree.selection() or list(self.servers.values())
+        self.v_server.set(next((n for n, k in self.servers.items() if k == picked[0]), "") if picked else "")
+
+        bar = ttk.Frame(win)
+        bar.pack(side="bottom", fill="x", padx=pad, pady=(0, pad))
+        for text, cmd in (("启动选中", self.start), ("停止选中", self.stop), ("全部启动", self.start_all),
+                          ("全部停止", self.stop_all), ("删除", self.delete)):
+            ttk.Button(bar, text=text, command=cmd, style="Danger.TButton" if text == "删除" else "TButton").pack(
+                side="left", padx=(0, px(8)))
+        tf = card_frame(win)
+        tf.pack(fill="both", expand=True, padx=pad, pady=pad)
+        self.tree = ttk.Treeview(tf, height=4, columns=[c[0] for c in self.COLS], show="headings", selectmode="extended")
+        for key, title, width in self.COLS:
+            self.tree.heading(key, text=title, anchor="w")
+            self.tree.column(key, width=px(width), stretch=(key == "message"), anchor="w")
+        sb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=auto_scroll(sb, self.tree, side="right", fill="y"))
+        self.tree.pack(side="left", fill="both", expand=True)
+        for tag, color in (("ok", "#1a7f37"), ("bad", "#cf222e"), ("run", "#0969da"), ("muted", "#888")):
+            self.tree.tag_configure(tag, foreground=color)
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.refresh()
+
+    @staticmethod
+    def server_name(h):
+        key = host_key(h["ip"], h["port"])
+        return f"{h['remark']}  {key}" if h["remark"] else key
+
+    def refresh(self):
+        names = {v: k for k, v in self.servers.items()}
+        rows = self.tunnels.all()
+        for k in set(self.tree.get_children()) - {r[0] for r in rows}:
+            self.tree.delete(k)
+        for i, (key, t, (status, msg)) in enumerate(rows):   # 原地更新，保留选中和滚动位置
+            tag = {TN_OK: "ok", TN_FAIL: "bad", TN_CONN: "run", TN_RETRY: "run"}.get(status, "muted")
+            values = (names.get(t["server"], t["server"]), t["rport"], tunnel_target(t), t["remark"], status, msg)
+            if self.tree.exists(key):
+                self.tree.item(key, values=values, tags=(tag,))
+                self.tree.move(key, "", i)
+            else:
+                self.tree.insert("", i, iid=key, values=values, tags=(tag,))
+
+    def _on_select(self, _e=None):
+        sel = self.tree.selection()
+        t = self.tunnels.items.get(sel[0]) if len(sel) == 1 else None
+        if t:
+            self.v_server.set({v: k for k, v in self.servers.items()}.get(t["server"], ""))
+            for var, k in ((self.v_rport, "rport"), (self.v_host, "host"), (self.v_port, "port"), (self.v_remark, "remark")):
+                var.set(str(t[k]))
+
+    def save(self):
+        try:
+            key = self.tunnels.upsert(self.servers.get(self.v_server.get(), ""), self.v_rport.get(), self.v_host.get(),
+                                      self.v_port.get(), self.v_remark.get())
+        except (KmError, OSError) as e:
+            messagebox.showerror("保存失败", str(e), parent=self.win)
+            return
+        self.refresh()
+        self.tree.selection_set([key])
+        self.tree.see(key)
+
+    def selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先在列表中选中隧道", parent=self.win)
+        return sel
+
+    def start(self, keys=None):
+        for k in self.selected() if keys is None else keys:
+            self.tunnels.start(k)
+        self.refresh()
+
+    def stop(self, keys=None):
+        for k in self.selected() if keys is None else keys:
+            self.tunnels.stop(k)
+        self.refresh()
+
+    def start_all(self):
+        self.start(self.tree.get_children())
+
+    def stop_all(self):
+        self.stop(self.tree.get_children())
+
+    def delete(self):
+        sel = self.selected()
+        if not sel or not messagebox.askyesno("确认", f"删除 {len(sel)} 条隧道？", parent=self.win):
+            return
+        try:
+            for k in sel:
+                self.tunnels.delete(k)
+        except OSError as e:
+            messagebox.showerror("删除失败", str(e), parent=self.win)
+        self.refresh()
+
+
 class App:
     COLS = (("ip", "IP", 140), ("port", "端口", 60), ("user", "用户", 90), ("alias", "别名（ssh 名称）", 150),
             ("remark", "备注", 130),
@@ -974,6 +1327,8 @@ class App:
         w = int(self.store.ui.get("width") or 1360)
         hgt = int(self.store.ui.get("height") or 860)
         self.events = queue.Queue()
+        self.tunnels = Tunnels(self.store, emit=lambda kind, data: self.events.put((kind, data)))
+        self.tunnel_dialog = None
         self.busy = False
         self.running = set()
         self.hostkey_pending = []    # [(ip, 新指纹, 密码)]：本批结束后统一询问是否清除旧指纹重试
@@ -1047,6 +1402,7 @@ class App:
                            style="Danger.TButton" if destructive else "TButton")
             b.pack(side="left", padx=(0, self.px(8)))
             self.action_buttons.append(b)
+        ttk.Button(bar, text="隧道", command=self.open_tunnels).pack(side="left", padx=(0, self.px(8)))
 
         self.status = tk.StringVar()
         ttk.Label(self.root, textvariable=self.status, style="Hint.TLabel").pack(
@@ -1277,12 +1633,16 @@ class App:
         ips = self.selected()
         if not ips:
             return
-        if not messagebox.askyesno("确认", f"删除 {len(ips)} 条记录及其本机 ssh 配置条目？\n"
+        tunnels = [k for ip in ips for k in self.tunnels.of_server(ip)]
+        extra = f"，以及 {len(tunnels)} 条隧道" if tunnels else ""
+        if not messagebox.askyesno("确认", f"删除 {len(ips)} 条记录及其本机 ssh 配置条目{extra}？\n"
                                          "不会改动服务器。",
                                    parent=self.root):
             return
         for ip in ips:
             try:
+                for k in self.tunnels.of_server(ip):
+                    self.tunnels.delete(k)
                 self.store.delete(ip)
                 self.log(f"[{ip}] 已删除记录")
             except OSError as e:
@@ -1336,6 +1696,11 @@ class App:
             except OSError as e:
                 self.log(f"[{ip}] 打开终端失败：{e}")
 
+    def open_tunnels(self):
+        if self.tunnel_dialog and self.tunnel_dialog.win.winfo_exists():
+            self.tunnel_dialog.win.destroy()   # 重新打开以取得最新的服务器列表；隧道在后台不受影响
+        self.tunnel_dialog = TunnelDialog(self)
+
     # ---- 事件循环 ----
     def _poll(self):
         try:
@@ -1346,6 +1711,9 @@ class App:
                 elif kind == "row_done":
                     self.running.discard(data)
                     self.refresh()
+                elif kind == "tunnel":
+                    if self.tunnel_dialog and self.tunnel_dialog.win.winfo_exists():
+                        self.tunnel_dialog.refresh()
                 elif kind == "hostkey":
                     self.hostkey_pending.append(data)
                 elif kind == "done":
@@ -1387,6 +1755,10 @@ class App:
             break
 
     def on_close(self):
+        n = len(self.tunnels.active())
+        if n and not messagebox.askyesno("确认", f"{n} 条隧道正在运行，退出后会断开。\n退出？", parent=self.root):
+            return
+        self.tunnels.stop_all()
         try:
             self.store.ui.update(width=int(self.root.winfo_width() / self.scale),
                                  height=int(self.root.winfo_height() / self.scale))
@@ -1566,6 +1938,33 @@ def selftest():
             secure_file(kp)
             rc, out = run([keygen, "-y", "-f", kp], timeout=30)
             check("secure_file fixes acl", rc == 0 and out.startswith("ssh-ed25519"))
+
+        # 9a. 隧道：校验、命令行只监听 127.0.0.1、保存重载、连不上时给出失败状态且不反复重试
+        for bad in (("", 1, "h", 1), ("s", 0, "h", 1), ("s", "x", "h", 1), ("s", 1, "h;rm", 1), ("s", 1, "-h h", 1),
+                    ("s", 1, "h", 65536)):
+            try:
+                validate_tunnel(*bad)
+                check(f"tunnel reject {bad}", False)
+            except KmError:
+                check(f"tunnel reject {bad}", True)
+        st.upsert("127.0.0.1", 1, "root", "tn")
+        tn = Tunnels(st, os.path.join(tmp, "tunnels.json"))
+        tkey = tn.upsert("127.0.0.1:1", "16666", " 10.0.0.3 ", "6666", "库")
+        targs = tunnel_args(st.get("127.0.0.1:1"), tn.items[tkey])
+        check("tunnel args", targs[targs.index("-R") + 1] == "127.0.0.1:16666:10.0.0.3:6666"
+              and "ExitOnForwardFailure=yes" in targs and "BatchMode=yes" in targs)
+        check("tunnel ipv6", tunnel_target({"host": "::1", "port": 5}) == "[::1]:5")
+        check("tunnel reload", Tunnels(st, tn.path).items == tn.items and len(tn.items) == 1)
+        check("tunnel ok line", RE_TUNNEL_OK.match("SSHKM_TUNNEL_OK 12 Thu Dec 31 09:00:00 2026").groups()
+              == ("12", "Thu Dec 31 09:00:00 2026") and RE_TUNNEL_OK.match("SSHKM_TUNNEL_OK").group(1) is None)
+        check("tunnel port busy", "占用" in classify("Error: remote port forwarding failed for listen port 1", "key"))
+        tn.start(tkey)
+        end = time.time() + 20
+        while tn.active(tkey) and time.time() < end:
+            time.sleep(0.1)
+        check("tunnel unreachable fails", tn.state(tkey)[0] == TN_FAIL and "拒绝" in tn.state(tkey)[1])
+        tn.delete(tkey)
+        check("tunnel delete", Tunnels(st, tn.path).items == {})
 
         # 10. 连接不存在的端口：应快速失败且不挂起
         h = {"ip": "127.0.0.1", "port": 1, "user": "root", "alias": "x"}
